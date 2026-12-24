@@ -29,7 +29,7 @@
 
 namespace tier_ttl {
 
-// The proposed defaults (user to confirm; change them here, and in the Mac registry rows of src/core/config.h, which
+// The defaults (change them here, and in the Mac registry rows of src/core/config.h, which
 // tools/tier_ttl_test.cc checks against these).
 constexpr double DEFAULT_TTL_H = 24;
 constexpr double DEFAULT_PIN_TTL_H = 0;

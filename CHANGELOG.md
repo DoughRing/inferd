@@ -22,7 +22,7 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   262,144 logits were scanned one after another while the GPU waited, 25 ms a step at 64 rows. NEON scans, a heap for `top_k`, and
   on the Mac all rows side by side. Same tokens, same seeds. Every server that samples with `srv::sample` gets the faster scan. The scans have a scalar fallback for builds without NEON, and a row holding a NaN takes the scalar loop.
 - **Snapshot tiers clean up after themselves** (DGX Spark `SNAP_DIR` / `DS_SNAP_DIR`, Mac `SPILL_DIR`). Replies are
-  unchanged; only which files stay on disk changes. Defaults proposed, to be confirmed before release:
+  unchanged; only which files stay on disk changes. The defaults:
   - `SNAP_TTL_H` (24): an entry not used for this many hours is removed, at start and every `SNAP_SWEEP_S` (300 s)
     while the server runs, through the tier's own accounting. Pinned entries (DGX Spark: at least `SNAP_PIN_MIN`
     tokens; Mac: named contexts and sessions) follow `SNAP_PIN_TTL_H` (0: never by age). A hit touches the entry's
