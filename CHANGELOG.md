@@ -21,6 +21,17 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 - **NemoChonk decodes faster with many agents: tokens are picked without a scalar loop or a sort** (`src/core/fast_pick.h`): each row's
   262,144 logits were scanned one after another while the GPU waited, 25 ms a step at 64 rows. NEON scans, a heap for `top_k`, and
   on the Mac all rows side by side. Same tokens, same seeds. Every server that samples with `srv::sample` gets the faster scan. The scans have a scalar fallback for builds without NEON, and a row holding a NaN takes the scalar loop.
+- **Snapshot tiers clean up after themselves** (DGX Spark `SNAP_DIR` / `DS_SNAP_DIR`, Mac `SPILL_DIR`). Replies are
+  unchanged; only which files stay on disk changes. Defaults proposed, to be confirmed before release:
+  - `SNAP_TTL_H` (24): an entry not used for this many hours is removed, at start and every `SNAP_SWEEP_S` (300 s)
+    while the server runs, through the tier's own accounting. Pinned entries (DGX Spark: at least `SNAP_PIN_MIN`
+    tokens; Mac: named contexts and sessions) follow `SNAP_PIN_TTL_H` (0: never by age). A hit touches the entry's
+    file, so the age survives a restart. Opt out: `SNAP_TTL_H=0`.
+  - `SNAP_FOREIGN_DAYS` (7): at start, files the engine cannot use are removed once idle that long, logged with their
+    count and size: on the DGX Spark another build's or configuration's `.fntier` files, this rank's unreadable
+    `.dstier` files and leftover `.tmp` files (until now kept forever and not counted against `DISK_SNAP_GB`); on the
+    Mac other ports' stopped SSD tiers beside `SPILL_DIR` (`spill-*`, owner marker present, lock free). Opt out:
+    `SNAP_FOREIGN_DAYS=0`.
 
 ### Fixed
 - **`nc_server` could crash on its first request** (Mac): the `NC_HEAT` thread looked its kernel up in the pipeline maps, which have no
@@ -53,6 +64,11 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   27.2.1): `BUILD-INFO` now names the oldest macOS the build may start on (`macos_min`, by default the build host's version;
   `MACOS_MIN=27.N tools/package.sh` once the gates have passed on that version), and `install.sh` and `run.sh` refuse an older system and
   say what to do. Only the major version was compared before.
+- **Mac SSD tier on a nearly full disk** (IDEAS #170): the quota is now at most `SPILL_FREE_PCT` (50) of the volume's
+  free space less `SPILL_FREE_FLOOR_GIB` (4) at start, never above `SPILL_GIB`, logged when it is lowered; a quota
+  too small for one 2k-token context turns the tier off. A server stopped with SIGTERM / SIGINT now removes its
+  non-persistent tier's files (the shutdown path skipped that, so every stopped server left them behind: 3.0 GiB on a
+  test machine with 5.3 GiB free, and the next test failed on a full disk).
 
 ## [0.8.2] - 2026-12-24
 
