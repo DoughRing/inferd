@@ -195,7 +195,8 @@ int main() {
     file(d + "/26a0fa5679a81611-0000000000000003.fntier", 2000, g_now - 6 * D);      // other sig, 6 days: kept
     file(d + "/c5eed366c2d0755e-0000000000000004.fntier.tmp", 50, g_now - 8 * D);    // leftover tmp: removed
     file(d + "/notes.txt", 10, g_now - 100 * D);                                      // not a tier file
-    symlink((d + "/26a0fa5679a81611-0000000000000003.fntier").c_str(), (d + "/bb7a1daf35d170c6-0000000000000005.fntier").c_str());
+    CHECK(symlink((d + "/26a0fa5679a81611-0000000000000003.fntier").c_str(),
+                  (d + "/bb7a1daf35d170c6-0000000000000005.fntier").c_str()) == 0, "a symlink to a foreign file");
     tier_ttl::Policy p;
     auto r = tier_ttl::sweep_foreign(d, p, g_now, [&](const std::string& f) { return tier_ttl::fn_foreign(f, own); });
     CHECK(r.removed == 2 && r.removed_bytes == 1050 && r.kept == 1 && r.kept_bytes == 2000, "two removed (1050 B), one kept");
