@@ -113,11 +113,11 @@ class Kwargs(unittest.TestCase):
             self.assertEqual(profiles.served_name(d), "nemochonk-nano-95b-a7b")
 
 
-THINK_REPLY = "[THINK]The user asks for the capital. Paris.[/THINK]Paris</s>"
-PLAIN = "Paris is the capital.</s>"
-CALL = '[THINK]Need weather.[/THINK][TOOL_CALLS]get_weather[ARGS]{"city": "Paris", "days": 3}</s>'
-TWO = 'Checking.[TOOL_CALLS]a[ARGS]{"x": "1"}[TOOL_CALLS]b[ARGS]{}</s>'
-MARK = ("[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "</s>")
+THINK_REPLY = "[THINK]The user asks for the capital. Paris.[/THINK]Paris"  # as served: a reply ends AT </s>, its text is never sent
+PLAIN = "Paris is the capital."
+CALL = '[THINK]Need weather.[/THINK][TOOL_CALLS]get_weather[ARGS]{"city": "Paris", "days": 3}'
+TWO = 'Checking.[TOOL_CALLS]a[ARGS]{"x": "1"}[TOOL_CALLS]b[ARGS]{}'
+MARK = ("[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]")
 
 
 def pieces(text, size):
@@ -178,17 +178,34 @@ class Split(unittest.TestCase):
         r, c = P.final("[TOOL_CALLS]f[ARGS]")
         self.assertEqual(c, "<tool_call>\n<function=f>\n")
 
+    def test_call_ends_without_the_text_of_eos(self):
+        """serve.py never sends the text of the </s> that ends a reply: whole arguments close the last call, others do not."""
+        self.assertEqual(P.final(CALL + "</s>"), P.final(CALL))
+        self.check(CALL[:-1], "Need weather.", tool("get_weather", [("city", "Paris")])[:-len("</function>\n</tool_call>")])
+
+    def test_forced_call(self):
+        """tool_choice: the reply opens inside the call, streamed and whole."""
+        for fn, rest in (("get_weather", '{"city": "Paris"}'), (None, 'get_weather[ARGS]{"city": "Paris"}')):
+            self.check(P.force(fn) + rest, None, tool("get_weather", [("city", "Paris")]))
+
+    def test_marker_text_in_an_argument(self):
+        """"</s>" (HTML) and "[TOOL_CALLS]" inside a string are the string's; "</s>" in an answer is shown."""
+        for s in ("<s>old</s> new", "say [TOOL_CALLS] or [THINK]", 'a \\" [ARGS] b'):
+            want = json.loads('"' + s + '"')
+            self.assertEqual(P.final('[TOOL_CALLS]f[ARGS]{"t": "' + s + '"}')[1], tool("f", [("t", want)]))
+        self.check("Mistral ends a turn with </s>.", None, "Mistral ends a turn with </s>.")
+
     def test_name_only_call(self):
-        self.check("[TOOL_CALLS]ping</s>", None, tool("ping", []))
+        self.assertEqual(P.final("[TOOL_CALLS]ping[ARGS]{}"), (None, tool("ping", [])))
 
     def test_nested_args_roundtrip(self):
-        c = P.final('[TOOL_CALLS]f[ARGS]{"o": {"a": [1, 2]}, "s": "x\\ny", "b": true}</s>')[1]
+        c = P.final('[TOOL_CALLS]f[ARGS]{"o": {"a": [1, 2]}, "s": "x\\ny", "b": true}')[1]
         self.assertIn('<parameter=o>\n{"a": [1, 2]}\n</parameter>', c)
         self.assertIn("<parameter=s>\nx\ny\n</parameter>", c)
         self.assertIn("<parameter=b>\ntrue\n</parameter>", c)
 
     def test_malformed_args_visible(self):
-        r, c = P.final("[TOOL_CALLS]f[ARGS]not json</s>")
+        r, c = P.final("[TOOL_CALLS]f[ARGS]not json")
         self.assertEqual(c, "[TOOL_CALLS]f[ARGS]not json")
 
     def test_partial_marker_held(self):

@@ -3,6 +3,10 @@
 //   nc_test gen MODEL_DIR TOKENS N [chunk=256]               greedy continuation of each line (ids)
 //   nc_test bench MODEL_DIR PROMPT_LEN GEN [chunk=512]       single-stream prefill and decode tok/s, memory
 //   nc_test spec MODEL_DIR TOKENS N DEPTHS [chunk=512]       MTP drafter vs plain greedy (equality, acceptance, timing)
+//   nc_test rollback MODEL_DIR TOKENS N [DEPTH=3]            verify steps with accepted and rejected drafts against one-row
+//                                                            steps on the same tokens: every logit and state bit
+//   nc_test costs MODEL_DIR TOKENS CTX B,B,.. K,K,.. [REPS]  GPU time of a drafter pass and of a verify step of B requests x K
+//                                                            drafts, on real text with CTX tokens in every cache
 //   nc_test pfprof MODEL_DIR TOKENS CHUNK [REPS] [MAXLEN]   prefill timing on real text (PROF_KERNELS=1: kernel table)
 // TOKENS: one sequence per line, space-separated token ids (the reference driver's tokens.txt).
 #include <algorithm>
@@ -10,6 +14,7 @@
 #include <thread>
 #include <cstdio>
 #include <fstream>
+#include <random>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -57,6 +62,7 @@ int main(int argc, char** argv) {
   NSString* exe = [[NSBundle mainBundle] executablePath];
   std::string bdir = [[exe stringByDeletingLastPathComponent] UTF8String];
   Gpu g(bdir + "/nemochonk.metallib");
+  g.add_source(bdir + "/nc_kernels.metal");
   const double t0 = now();
   if (cmd == "logits" || cmd == "gen") {
     auto seqs = read_toks(argv[3]);
@@ -93,11 +99,13 @@ int main(int argc, char** argv) {
       const int tail = knob::i(KN::NC_DECODE_TAIL);
       const int split = knob::i(KN::NC_SPLIT_AT);
       const int n = (int)s.size();
+      uint64_t bits = 14695981039346656037ull;  // NX_HASH=1: a fingerprint of all logits, to compare builds to the bit
       for (int p = 0; p < n;) {
         int T = p >= n - tail ? 1 : std::min<int>(chunk, std::max(1, n - tail) - p);
         if (p < split && p + T > split && split - p >= 17) T = split - p;  // NC_SPLIT_AT: nc_server's NC_SNAP_SYS chunk boundary (none when it would leave a chunk under 17 rows, as nc_server)
         const int nout = cmd == "logits" ? T : 1;
         gpu += m.step(0, s.data() + p, p, T, nout, emb.empty() ? nullptr : emb.data(), emb.empty() ? nullptr : eix.data() + p);
+        if (getenv("NX_HASH")) { const uint32_t* w = (const uint32_t*)m.logit_rows(); for (size_t i = 0; i < (size_t)nout * V; i++) bits = (bits ^ w[i]) * 0x100000001b3ull + (bits >> 29); }
         if (f)
           for (int i = 0; i < nout; i++) {
             const int pos = p + T - nout + i;
@@ -107,6 +115,7 @@ int main(int argc, char** argv) {
         p += T;
       }
       if (f) fclose(f);
+      if (getenv("NX_HASH")) printf("BITS text %zu: %d tokens in %d-row steps, the last %d one by one: %016llx\n", si, n, chunk, std::min(tail, n), (unsigned long long)bits);
       int id[5];
       top5(last.data(), V, id);
       fprintf(stderr, "seq %zu: %zu tokens, %.2f s (GPU %.2f s); last top-5:", si, s.size(), now() - t1, gpu);
@@ -141,8 +150,7 @@ int main(int argc, char** argv) {
     const int chunk = argc > 6 ? atoi(argv[6]) : 512;
     int maxlen = 0;
     for (auto& q : seqs) maxlen = std::max<int>(maxlen, q.size());
-    nc::Model m(g, dir, params, chunk, 1, maxlen + N + 16, 8, true);
-    m.enable_spec(4);
+    nc::Model m(g, dir, params, chunk, 1, maxlen + N + 16, 8, *std::max_element(depths.begin(), depths.end()));
     fprintf(stderr, "loaded %.1f GiB in %.1f s; GPU allocated %.1f GiB\n", m.weight_bytes / 1073741824.0, now() - t0,
             g.dev.currentAllocatedSize / 1073741824.0);
     const int V = m.cfg.V;
@@ -179,45 +187,34 @@ int main(int argc, char** argv) {
       printf("seq %zu (%d prompt tokens): plain %d tokens %.2f tok/s (GPU %.2f ms/token)\n", si, n, N, N / plain_s, gplain / N * 1e3);
       for (int K : depths) {
         m.zero_slot(0);
+        m.forget(0, 0);
         int first = -1;
         for (int p = 0; p < n; p += chunk) {
           const int T = std::min(chunk, n - p);
+          m.no_draft(T);
           m.step(0, P.data() + p, p, T, 1);
           if (p + T == n) first = argmax(m.logit_rows(), V);
-          std::vector<int> nx(P.begin() + p + 1, P.begin() + p + T);
-          nx.push_back(p + T < n ? P[p + T] : first);
-          m.draft(0, nx.data(), m.fin_rows(0), p, T);  // the drafter's cache for this chunk (+ the first draft)
+          for (int i = 0; i < T; i++) m.miss(0, p + i, p + i + 1 < n ? P[p + i + 1] : first, i);
         }
         std::vector<int> out;
         int cur = first, pos = n, cycles = 0;
         std::vector<int> reach(K + 1, 0), acc(K + 1, 0);
-        double gd = 0, gv = 0, gc = 0;
+        double gd = 0, gv = 0;
         const double ts0 = now(), us0 = unix_now();
-        int d[4];
-        d[0] = argmax(m.draft_logits(), V);
         while ((int)out.size() < N) {
-          int lastrow = 0;  // the row of mh holding the drafter's last output hidden
-          for (int j = 1; j < K; j++) {
-            gd += m.draft(0, &d[j - 1], m.mtp_hidden(lastrow), pos + j - 1, 1);
-            lastrow = 0;
-            d[j] = argmax(m.draft_logits(), V);
-          }
-          int row[5] = {cur, d[0], d[1], d[2], d[3]};
-          m.set_tape(true);
-          gv += m.step(0, row, pos, K + 1, K + 1);
-          m.set_tape(false);
-          int y[5];
+          gd += m.draft({{0, K}});
+          int row[8] = {cur}, y[8], k = 0;
+          for (int j = 0; j < K; j++) row[j + 1] = m.pick(0, j);
+          gv += m.step({nc::Model::Seq{0, pos, K + 1, row, K + 1, nullptr, nullptr, K}});
           for (int i = 0; i <= K; i++) y[i] = argmax(m.logit_rows() + (size_t)i * V, V);
-          int k = 0;
-          while (k < K && d[k] == y[k]) k++;
+          while (k < K && row[k + 1] == y[k]) k++;
           for (int j = 0; j < K; j++) { if (j <= k) reach[j]++; if (j < k) acc[j]++; }
           cycles++;
-          if (k < K) gc += m.commit_rows(0, k);
-          for (int i = 0; i <= k && (int)out.size() < N; i++) out.push_back(i == 0 ? cur : y[i - 1]);
-          // emitted this cycle: cur, then y[0..k-1] (= the accepted drafts); y[k] is the next cur
-          std::vector<int> ys(y, y + k + 1);
-          gd += m.draft(0, ys.data(), m.fin_rows(0), pos, k + 1);
-          d[0] = argmax(m.draft_logits(), V);
+          m.accept(0, k);
+          for (int i = 0; i <= k; i++) {
+            m.miss(0, pos + i, y[i], i);
+            if ((int)out.size() < N) out.push_back(row[i]);  // the current token, then the accepted drafts; y[k] is the next one
+          }
           cur = y[k];
           pos += k + 1;
         }
@@ -226,14 +223,167 @@ int main(int argc, char** argv) {
         int same = 0;
         while (same < N && out[same] == plain[same]) same++;
         printf("seq %zu depth %d: %s (%d/%d tokens equal); %d cycles, %.2f tokens/cycle, %.2f tok/s (plain %.2f, x%.2f); "
-               "GPU per cycle: draft %.2f ms, verify %.2f ms, commit %.3f ms; acceptance per position:",
+               "GPU per cycle: draft %.2f ms, verify %.2f ms; acceptance per position:",
                si, K, same == N ? "SAME as plain" : "DIFFERENT", same, N, cycles, (double)N / cycles, N / spec_s, N / plain_s,
-               plain_s / spec_s, gd / cycles * 1e3, gv / cycles * 1e3, gc / cycles * 1e3);
+               plain_s / spec_s, gd / cycles * 1e3, gv / cycles * 1e3);
         for (int j = 0; j < K; j++) printf(" d%d=%d/%d (%.0f%%)", j + 1, acc[j], reach[j], reach[j] ? 100.0 * acc[j] / reach[j] : 0.);
         printf("\n");
         if (same < N) printf("  first difference at token %d: plain %d (top-1 margin %.4f), drafted %d\n", same, plain[same], margin[same], out[same]);
         fflush(stdout);
       }
+    }
+    return 0;
+  }
+  if (cmd == "rollback") {
+    // Slot 0 takes N tokens of line 0 one row a step. The other slots take the same tokens in verify steps, side by side,
+    // each with its own random number of drafts of which some are wrong. Every row that stays must give slot 0's logits bit
+    // for bit. Then all slots read one more prompt chunk (some with accepted drafts still to replay) and must end in the
+    // same state. Run it with NX_FAST=0: there a row's bits do not depend on how many rows (up to 16) share its step.
+    const auto seqs = read_toks(argv[3]);
+    const auto& tk = seqs[0];
+    const int N = atoi(argv[4]), depth = argc > 5 ? atoi(argv[5]) : 3, S = 1 + std::min(3, 16 / (depth + 1)), C = 40, P = (int)tk.size() - N - C;
+    if (P < 32) { fprintf(stderr, "line 0 is too short\n"); return 1; }
+    nc::Model m(g, dir, params, 512, S, (int)tk.size() + 32, 16, depth);
+    const int V = m.cfg.V;
+    std::vector<std::vector<uint64_t>> h(S);
+    auto hash = [&](int row) {
+      const uint64_t* x = (const uint64_t*)(m.logit_rows() + (size_t)row * V);
+      uint64_t z = 1469598103934665603ull;
+      for (int i = 0; i < V / 2; i++) z = (z ^ x[i]) * 1099511628211ull;
+      return z;
+    };
+    for (int s = 0; s < S; s++) { m.zero_slot(s); for (int p = 0; p < P; p += 512) m.step(s, tk.data() + p, p, std::min(512, P - p), 1); }
+    for (int i = 0; i < N; i++) { m.step(0, &tk[P + i], P + i, 1, 1); h[0].push_back(hash(0)); }
+    std::mt19937 rng(7);
+    int pos[4] = {P, P, P, P}, steps = 0, ahead = 0, drafts = 0, wrong = 0, bad = 0;
+    for (bool more = true; more;) {
+      std::vector<nc::Model::Seq> sq;
+      int row[4][8], r0[4], T = 0;
+      for (int s = 1; s < S; s++) {
+        const int left = P + N - pos[s];
+        if (!left) continue;
+        const int k = std::min<int>(rng() % (depth + 1), left - 1);
+        const int ok = left <= depth + 1 ? k : rng() % (k + 1);  // the first `ok` drafts are right
+        for (int i = 0; i <= k; i++) row[s][i] = tk[pos[s] + i];
+        if (ok < k) { row[s][ok + 1] = 1000 + rng() % 50000; wrong++; }
+        sq.push_back({s, pos[s], k + 1, row[s], k + 1, nullptr, nullptr, k});
+        r0[s] = T; T += k + 1; drafts += k;
+      }
+      if (!(more = !sq.empty())) break;
+      m.step(sq);
+      steps++;
+      for (auto& q : sq) {
+        int ok = 0;
+        while (ok < q.drafts && q.tok[ok + 1] == tk[q.pos0 + ok + 1]) ok++;
+        for (int i = 0; i <= ok; i++) h[q.slot].push_back(hash(r0[q.slot] + i));
+        m.accept(q.slot, ok);
+        pos[q.slot] += ok + 1;
+      }
+    }
+    for (int s = 1; s < S; s++) ahead += m.npend[s] > 0;
+    printf("rollback: depth %d, %d verify steps, %d drafts, %d wrong; %d slots with drafts left to replay before the last chunk\n", depth, steps, drafts, wrong, ahead);
+    std::vector<nc::Model::Seq> sq;
+    for (int s = 0; s < S; s++) sq.push_back({s, P + N, C, tk.data() + P + N, 1});
+    m.step(sq);
+    std::vector<std::vector<char>> st(S);
+    for (int s = 0; s < S; s++) { h[s].push_back(hash(s)); m.save_state(s, st[s]); }
+    const size_t cb = (size_t)m.ring * m.cfg.convC() * 2, one = m.gdp_slot_bytes();
+    for (int s = 1; s < S; s++) {
+      int d = 0, first = -1;
+      for (int i = 0; i <= N; i++) if (h[s][i] != h[0][i]) { d++; if (first < 0) first = i; }
+      size_t ds = 0, dc = 0;
+      for (size_t i = 0; i < st[0].size(); i++) if (st[s][i] != st[0][i]) {
+        const int at = (int)(i % one / (cb / m.ring)), back = ((P + N + C - 1 - at) % m.ring + m.ring) % m.ring;
+        if (i % one >= cb) ds++;
+        else if (back < 3) dc++;  // the ring's last 3 positions count
+      }
+      bad += d + (ds + dc > 0);
+      printf("rollback slot %d: %d of %d rows with other logits (first %d); state bytes that differ %zu, conv inputs %zu\n", s, d, N + 1, first, ds, dc);
+    }
+    printf("rollback: %s\n", bad ? "DIFFERENT" : "SAME BITS");
+    return bad != 0;
+  }
+  if (cmd == "costs") {
+    const auto seqs = read_toks(argv[3]);
+    auto ints = [](const char* s) { std::vector<int> v; std::stringstream ss(s); std::string x; while (std::getline(ss, x, ',')) v.push_back(atoi(x.c_str())); return v; };
+    const int ctx = atoi(argv[4]), reps = argc > 7 ? atoi(argv[7]) : 8;
+    const auto Bs = ints(argv[5]), Ks = ints(argv[6]);
+    const int Bm = *std::max_element(Bs.begin(), Bs.end()), Km = *std::max_element(Ks.begin(), Ks.end());
+    int used = 0;
+    for (int B : Bs) for (int K : Ks) if (B * (K + 1) <= 256) used += (K + 1) * (reps + 2);
+    const int L = ctx + used + 8;
+    std::vector<std::vector<int>> tx(Bm);  // each slot's text: whole lines, other ones for every slot
+    for (int b = 0, l = 0; b < Bm; b++) while ((int)tx[b].size() < L) { const auto& q = seqs[l++ % seqs.size()]; tx[b].insert(tx[b].end(), q.begin(), q.end()); }
+    nc::Model m(g, dir, params, 4096, Bm, L, 256, std::max(Km, 1));
+    std::vector<int> pos(Bm, 0);
+    auto fin = [&](std::vector<nc::Model::Seq>& sq) {  // all rows stay; the drafter still has to read them
+      int row = 0;
+      for (auto& q : sq) {
+        for (int i = 0; i < q.n; i++) m.miss(q.slot, q.pos0 + i, tx[q.slot][q.pos0 + i + 1], row + i);
+        row += q.n;
+        pos[q.slot] += q.n;
+      }
+    };
+    for (int b = 0; b < Bm;) {  // prompt rows, up to 4096 a step
+      std::vector<nc::Model::Seq> sq;
+      for (int left = 4096; b < Bm && left > 0;) {
+        if (!pos[b] && (sq.empty() || sq.back().slot != b)) m.zero_slot(b);
+        const int n = std::min(left, ctx - pos[b]);
+        sq.push_back({b, pos[b], n, tx[b].data() + pos[b], 0});
+        left -= n;
+        if (pos[b] + n == ctx) b++; else break;
+      }
+      m.no_draft(4096);
+      m.step(sq);
+      fin(sq);
+    }
+    printf("costs: %d tokens in every cache; ms on the GPU (best / median of %d)\n", ctx, reps);
+    auto kernels = [](int n) {  // PROF_KERNELS=1: every dispatch alone in its command buffer
+      if (!Enc::prof) return;
+      std::vector<std::pair<double, std::string>> v;
+      double tot = 0;
+      for (auto& [k, ms] : *Enc::prof) { v.push_back({ms / n, k}); tot += ms / n; }
+      std::sort(v.rbegin(), v.rend());
+      printf("    by kernel, one at a time (%.3f ms):", tot);
+      for (auto& [ms, k] : v) if (ms > 0.01 * tot) printf(" %s %.3f", k.c_str(), ms);
+      printf("\n");
+      Enc::prof->clear();
+    };
+    for (int B : Bs) {  // the drafter's layer without the output head: ten passes in one submission
+      if (Enc::prof) Enc::prof->clear();
+      double best = 1e9;
+      for (int r = 0; r < 4; r++) @autoreleasepool {
+        id<MTLCommandBuffer> cb = [g.queue commandBuffer];
+        Enc e(g, cb, m.nx && m.nx_phase);
+        for (int i = 0; i < B; i++) { int row[4] = {i, pos[i], i, 0}; memcpy((int*)m.rtab.contents + 4 * i, row, 16); ((int*)m.toks.contents)[i] = tx[i][pos[i] + 1]; }
+        for (int i = 0; i < 10; i++) m.draft_pass(e, B, pos[0] + 1, m.toks, m.fin);
+        e.end(); [cb commit]; [cb waitUntilCompleted];
+        best = std::min(best, (cb.GPUEndTime - cb.GPUStartTime) * 1e2);
+      }
+      printf("  drafter layer alone, %d rows: %.3f ms a pass\n", B, best);
+      kernels(40);
+    }
+    for (int B : Bs) for (int K : Ks) {
+      if (B * (K + 1) > 256) continue;
+      std::vector<double> td, ts, tw;
+      for (int r = -2; r < reps; r++) {
+        std::vector<nc::Model::Seq> sq;
+        for (int b = 0; b < B; b++) sq.push_back({b, pos[b], K + 1, tx[b].data() + pos[b], K + 1, nullptr, nullptr, K});
+        std::vector<nc::Model::Ask> ask;
+        if (K) for (int b = 0; b < B; b++) ask.push_back({b, K});
+        const double t1 = now();
+        double d = 0;
+        if (K) d = m.draft(ask); else m.no_draft(B);
+        const double t = m.step(sq);
+        if (r >= 0) { tw.push_back((now() - t1) * 1e3); ts.push_back(t * 1e3); td.push_back(d * 1e3); }
+        fin(sq);
+      }
+      auto md = [](std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; };
+      auto lo = [](std::vector<double> v) { return *std::min_element(v.begin(), v.end()); };
+      printf("  B=%-3d K=%d rows=%-3d  step %6.2f / %6.2f   draft %5.2f / %5.2f (%.2f a pass)   wall %6.2f\n", B, K, B * (K + 1), lo(ts), md(ts), lo(td), md(td),
+             K ? lo(td) / K : 0., md(tw));
+      kernels(reps + 2);
+      fflush(stdout);
     }
     return 0;
   }

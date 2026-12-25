@@ -4,12 +4,14 @@
 #import <Metal/Metal.h>
 #import <IOKit/IOKitLib.h>
 #include <cstdio>
+#include <unistd.h>
 #include <cstring>
 #include <map>
 #include <unordered_map>
 #include <string>
 #include <chrono>
 #include <vector>
+#include <initializer_list>
 #include "../../core/config.h"
 
 struct Gpu {
@@ -86,6 +88,25 @@ struct Gpu {
     if (!lib) { fprintf(stderr, "metallib %s: %s\n", metallib.c_str(), err.localizedDescription.UTF8String); exit(1); }
   }
 
+  // Kernels compiled from source at start, looked up before the shipped library, for a Mac without Xcode, and
+  // 0.8.2's metallib (macOS 27.3 SDK) does not load its NAX pipelines on 27.2.1, so the matrix-unit kernels come from
+  // 0.8.1's metallib and 0.8.2's nc_* kernels from here.
+  id<MTLLibrary> xlib = nil;
+  void add_source(const std::string& path) {
+    NSError* err = nil;
+    const auto t0 = std::chrono::steady_clock::now();
+    if (access(path.c_str(), R_OK) != 0) return;  // no source beside the binary: the shipped library alone
+    NSString* src = [NSString stringWithContentsOfFile:[NSString stringWithUTF8String:path.c_str()] encoding:NSUTF8StringEncoding error:&err];
+    if (!src) { fprintf(stderr, "kernels %s: %s\n", path.c_str(), err.localizedDescription.UTF8String); exit(1); }
+    MTLCompileOptions* o = [MTLCompileOptions new];
+    o.languageVersion = MTLLanguageVersion4_1;  // native e2m1 / e4m3 tensors
+    o.mathMode = MTLMathModeSafe;
+    xlib = [dev newLibraryWithSource:src options:o error:&err];
+    if (!xlib) { fprintf(stderr, "kernels %s: %s\n", path.c_str(), err.localizedDescription.UTF8String); exit(1); }
+    fprintf(stderr, "inferd: %s compiled in %.2f s\n", path.c_str(),
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+  }
+
   // Pipeline creations so far and the time spent in them (the warm-up reports these; PSO_LOG=1 logs each one).
   int pso_created = 0;
   double pso_ms = 0;
@@ -124,11 +145,13 @@ struct Gpu {
     nax_check(name);
     const auto t0 = std::chrono::steady_clock::now();
     NSError* err = nil;
-    id<MTLFunction> f = [lib newFunctionWithName:[NSString stringWithUTF8String:name.c_str()]];
+    id<MTLFunction> f = xlib ? [xlib newFunctionWithName:[NSString stringWithUTF8String:name.c_str()]] : nil;
+    if (!f) f = [lib newFunctionWithName:[NSString stringWithUTF8String:name.c_str()]];
     if (!f) { fprintf(stderr, "no kernel %s\n", name.c_str()); exit(1); }
     id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:f error:&err];
     if (!p) { fprintf(stderr, "pso %s: %s\n", name.c_str(), err.localizedDescription.UTF8String); exit(1); }
     psos[name] = p;
+    pso_names[(__bridge void*)p] = name;
     pso_note(name, t0);
     return p;
   }
@@ -234,17 +257,27 @@ struct Enc {
   void bar() { if (conc) [e memoryBarrierWithScope:MTLBarrierScopeBuffers]; }
   void phases_begin() { autobar = false; }
   void phases_end() { bar(); autobar = true; }
+  // PROF_REP=n (with PROF_KERNELS): kernels that leave their inputs alone run n times in a row, so the time a dispatch
+  // takes in a chain is seen without the cost of a command buffer of its own
+  static inline int prof_rep = getenv("PROF_REP") ? atoi(getenv("PROF_REP")) : 1;
+  int reps() const {
+    static const char* const st[] = {"wread", "gdp_step", "gdp_draft", "nc_write", "nc_resid", "conv_state", "conv_ring", "gdp_scan"};
+    if (prof_rep <= 1) return 1;
+    for (const char* x : st) if (pname.find(x) != std::string::npos) return 1;
+    return prof_rep;
+  }
   void prof_flush() {
     [e endEncoding];
     [pcb commit];
     [pcb waitUntilCompleted];
-    (*prof)[pname] += (pcb.GPUEndTime - pcb.GPUStartTime) * 1e3;
+    (*prof)[pname] += (pcb.GPUEndTime - pcb.GPUStartTime) * 1e3 / reps();
     pcb = [g.queue commandBuffer];
     e = [pcb computeCommandEncoder];
   }
   static inline std::map<std::string, uint64_t>* hist = knob::raw(KN::DISPATCH_HIST) ? new std::map<std::string, uint64_t> : nullptr;
   Enc& k(const char* name) {
     if (hist) (*hist)[name]++;
+    if (rec) { rec_k(g.pso_ptr(name)); return *this; }
     if (prof) pname = name;
     [e setComputePipelineState:g.pso_ptr(name)];
     return *this;
@@ -258,7 +291,58 @@ struct Enc {
     if (prof && !c.hist.empty()) { pname = c.hist; [e setComputePipelineState:c.p]; return *this; }
     return k(c.p);
   }
+  // Independent command chains of one block side by side. While `rec` is set, dispatches are recorded into
+  // that chain instead of encoded; par() puts the next dispatch in the previous one's phase (neither reads what the
+  // other writes). zip() encodes phase i of every chain together, then one barrier. Every kernel binds all it reads.
+  struct Cmd {
+    __unsafe_unretained id<MTLComputePipelineState> p;
+    __unsafe_unretained id<MTLBuffer> ib;
+    size_t ioff;
+    MTLSize grid, tg;
+    int kind, nb, na, used;
+    bool par;
+    struct B { __unsafe_unretained id<MTLBuffer> b; size_t off; int i; } b[12];
+    struct A { short i, n, at; } a[16];
+    alignas(8) unsigned char bytes[256];
+  };
+  std::vector<Cmd>* rec = nullptr;
+  bool next_par = false;
+  Enc& par() { if (rec) next_par = true; return *this; }
+  void rec_k(id<MTLComputePipelineState> p) {
+    rec->emplace_back();
+    Cmd& c = rec->back();
+    c.p = p; c.nb = c.na = c.used = 0; c.par = next_par; c.ib = nil;
+    next_par = false;
+  }
+  void emit(const Cmd& c) {
+    if (prof) { auto it = g.pso_names.find((__bridge void*)c.p); pname = it != g.pso_names.end() ? it->second : "(pipeline)"; }
+    [e setComputePipelineState:c.p];
+    for (int i = 0; i < c.nb; i++) [e setBuffer:c.b[i].b offset:c.b[i].off atIndex:c.b[i].i];
+    for (int i = 0; i < c.na; i++) [e setBytes:c.bytes + c.a[i].at length:c.a[i].n atIndex:c.a[i].i];
+    dispatches++;
+    for (int r = prof ? reps() : 1; r; r--)
+      if (c.kind == 0) [e dispatchThreadgroups:c.grid threadsPerThreadgroup:c.tg];
+      else if (c.kind == 1) [e dispatchThreads:c.grid threadsPerThreadgroup:c.tg];
+      else [e dispatchThreadgroupsWithIndirectBuffer:c.ib indirectBufferOffset:c.ioff threadsPerThreadgroup:c.tg];
+    if (prof) prof_flush();
+  }
+  void zip(std::initializer_list<std::vector<Cmd>*> chains) {
+    size_t pos[8] = {0};
+    for (bool any = true; any;) {
+      any = false;
+      int c = 0;
+      for (auto* v : chains) {
+        size_t& i = pos[c++];
+        if (i >= v->size()) continue;
+        any = true;
+        do emit((*v)[i++]); while (i < v->size() && (*v)[i].par);
+      }
+      if (any && !prof) bar();
+    }
+    for (auto* v : chains) v->clear();
+  }
   Enc& k(id<MTLComputePipelineState> p) {
+    if (rec) { rec_k(p); return *this; }
     if (prof || hist) {
       auto it = g.pso_names.find((__bridge void*)p);
       pname = it != g.pso_names.end() ? it->second : "(pipeline)";
@@ -267,15 +351,39 @@ struct Enc {
     [e setComputePipelineState:p];
     return *this;
   }
-  Enc& buf(int i, const BufRef& r) { [e setBuffer:r.buf offset:r.off atIndex:i]; return *this; }
-  template <class T> Enc& args(int i, const T& v) { [e setBytes:&v length:sizeof(T) atIndex:i]; return *this; }
+  Enc& buf(int i, const BufRef& r) {
+    if (rec) { Cmd& c = rec->back(); if (c.nb == 12) { fprintf(stderr, "Enc: too many buffers\n"); abort(); } c.b[c.nb++] = {r.buf, r.off, i}; return *this; }
+    [e setBuffer:r.buf offset:r.off atIndex:i]; return *this;
+  }
+  template <class T> Enc& args(int i, const T& v) {
+    if (rec) {
+      Cmd& c = rec->back();
+      if (c.na == 16 || c.used + sizeof(T) > sizeof c.bytes) { fprintf(stderr, "Enc: too many argument bytes\n"); abort(); }
+      memcpy(c.bytes + c.used, &v, sizeof(T));
+      c.a[c.na++] = {(short)i, (short)sizeof(T), (short)c.used};
+      c.used += (int)((sizeof(T) + 7) & ~size_t(7));
+      return *this;
+    }
+    [e setBytes:&v length:sizeof(T) atIndex:i]; return *this;
+  }
+  // threadgroup count written by an earlier kernel (3 uints at off)
+  void indirect(id<MTLBuffer> b, size_t off, MTLSize tg) {
+    if (rec) { Cmd& c = rec->back(); c.kind = 2; c.ib = b; c.ioff = off; c.tg = tg; return; }
+    dispatches++; [e dispatchThreadgroupsWithIndirectBuffer:b indirectBufferOffset:off threadsPerThreadgroup:tg];
+    if (prof) for (int r = reps(); r > 1; r--) [e dispatchThreadgroupsWithIndirectBuffer:b indirectBufferOffset:off threadsPerThreadgroup:tg];
+    if (prof) prof_flush(); else if (conc && autobar) bar();
+  }
   static inline uint64_t dispatches = 0;  // running count of kernel dispatches (profiling)
   void groups(MTLSize grid, MTLSize tg) {
+    if (rec) { Cmd& c = rec->back(); c.kind = 0; c.grid = grid; c.tg = tg; return; }
     dispatches++; [e dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+    if (prof) for (int r = reps(); r > 1; r--) [e dispatchThreadgroups:grid threadsPerThreadgroup:tg];
     if (prof) prof_flush(); else if (conc && autobar) bar();
   }
   void threads(MTLSize grid, MTLSize tg) {
+    if (rec) { Cmd& c = rec->back(); c.kind = 1; c.grid = grid; c.tg = tg; return; }
     dispatches++; [e dispatchThreads:grid threadsPerThreadgroup:tg];
+    if (prof) for (int r = reps(); r > 1; r--) [e dispatchThreads:grid threadsPerThreadgroup:tg];
     if (prof) prof_flush(); else if (conc && autobar) bar();
   }
   void end() { [e endEncoding]; }

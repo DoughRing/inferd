@@ -294,8 +294,16 @@ metal_budget() {
 # NemoChonk-Flash 422B-A24B (0.8.1, NC_FLASH=1): least-squares fit of 20 actual starts on the 512 GB Mac Studio (1 x 8k
 # .. 64 x 64k and 1 x 1M; max error 0.05 / 0.20 GiB): 231.65 + 17.167 N C / 1e6 + 0.0628 N + 1.89 C / 1e6; MTP head
 # 238.05 + 18.606 N C / 1e6 + 0.0681 N + 1.68 C / 1e6 (the same tower and margin as Nano). Default 64 x 65536: ~314 GiB.
+# --kv (25 Dec 2026): GiB gives Nano one budget of K/V memory for all agents (NX_KV_GIB: shared prompt starts are held
+# once, contexts take only what they use), with bf16 indexer keys; --context is then only the longest a request may be. The rest:
+# weights + drafter 56.05, state and pending drafts 0.044 a slot, up to NX_STATES saved states of 0.031, the score buffer
+# (prompt rows a step + 256) x C x 4 bytes, 3 GiB of other step buffers.
 nc_est() {  # N C MTP(0|1) -> estimated GiB in REPLY (the engine's allocation + the tower + the margin); NC_FLASH=1: Flash
   local -F f a b c
+  if [[ -n ${NX_KV_GIB:-} ]] && (( ! ${NC_FLASH:-0} )); then
+    REPLY=$(printf %.1f $(( ($3 ? 56.05 : 54.14) + NX_KV_GIB + 0.044 * $1 + 0.04 * ${NX_STATES:-$(( $1 > 96 ? $1 + 32 : 128 ))} + (${NC_PF_IDLE:-8192} + 256.0) * ($2 < 262144 ? $2 : 262144) * 4 / 1073741824 + 3.0 + 5.7 + 0.5 )))
+    return
+  fi
   if (( ${NC_FLASH:-0} )); then  # Flash: exact only (its 8-bit caches were not measured; NC_KV8 keeps this, larger, estimate)
     if (( $3 )); then f=238.05 a=18.606 b=0.0681 c=1.68; else f=231.65 a=17.167 b=0.0628 c=1.89; fi
   elif [[ ${NC_KV8:-0} == 1 ]]; then
@@ -309,6 +317,7 @@ nc_size() {  # -> RUNNING MAXCTX STEP NC_MTP NC_EST NC_BUDGET NC_FIT; agents / c
   if (( ${NC_FLASH:-0} )); then [[ -n $o_agents ]] || RUNNING=64
   else [[ -n $o_agents ]] || RUNNING=$(( RAM_GB >= 256 ? 64 : 16 )); fi
   [[ -n $o_ctx ]] || MAXCTX=65536
+  if [[ -n ${o_kv:-} ]] && (( ! ${NC_FLASH:-0} )); then export NX_KV_GIB=$o_kv NC_IXQ=${NC_IXQ:-1}; fi
   int_in agents "$RUNNING" 1 4096
   int_in max_ctx "$MAXCTX" 2048 1048576
   STEP=512 NC_FIT=0
@@ -1000,7 +1009,7 @@ elif [[ ${1:-} == start ]]; then
              BRNAME="NemoChonk Nano 95B-A7B" BRMIN=96
              (( NC_FLASH )) && BRNAME="NemoChonk-Flash 422B-A24B (a 512 GB Mac Studio)" BRMIN=512
              (( NC_FIT )) || [[ ${INFERD_OVER_BUDGET:-0} == 1 ]] ||
-               need "${BRNAME%% (*} $RUNNING x $MAXCTX needs about $NC_EST GiB (weights, KV, state, the vision tower) of this Mac's $NC_BUDGET GiB Metal budget: lower --agents or --context (--over-budget starts it anyway)"
+               need "${BRNAME%% \(*} $RUNNING x $MAXCTX needs about $NC_EST GiB (weights, KV, state, the vision tower) of this Mac's $NC_BUDGET GiB Metal budget: lower --agents or --context (--over-budget starts it anyway)"
              SIZING="$SIZING, ${NC_EST} of $NC_BUDGET GiB estimated$( (( NC_MTP )) && print -r -- ', MTP head drafting (depth 1)')" ;;
     esac
     # EXL3 packs (Mia 1214: ~192 GiB resident, Engram from DS_ENGRAM_FP8 on disk) and DS_X3_EXPERTS (a pack's experts

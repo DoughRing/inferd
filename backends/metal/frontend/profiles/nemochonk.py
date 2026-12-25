@@ -19,13 +19,16 @@ All markers are single special tokens, so they decode whole; a trailing partial 
 import os
 import re
 
-from profiles.inkling import _Call
+from profiles.inkling import _Call, _DEC
 
 THINK, ETHINK, TC, ARGS, EOS = "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "</s>"
-_MARKS = (THINK, ETHINK, TC, ARGS, EOS)
+_MARKS = (THINK, ETHINK, TC, ARGS)  # not EOS: the engine never sends its text, so "</s>" in a reply is what the model wrote
 _PRE = '{"args":'  # _Call parses {"name": N, "args": {...}}: the arguments object follows this prefix
 _MAXM = max(map(len, _MARKS))
 _ANY = re.compile("|".join(re.escape(m) for m in _MARKS))
+_THINK_HISTORY = os.environ.get("INFERD_NC_THINK_HISTORY", "1") != "0"
+# where an earlier reply begins: after the user's turn or the tool results, unless another block follows ("[" other than a tool call)
+_REPLY_START = re.compile(r"(\[/INST\]|\[/TOOL_RESULTS\])(?=[^\[]|\[TOOL_CALLS\])")
 _EFFORT = {"low": "low", "minimal": "low", "none": "low", "off": "low", "no_think": "low",
            "medium": "high", "high": "high", "xhigh": "max", "max": "max"}
 
@@ -38,8 +41,37 @@ def _hold(b):
     return 0
 
 
+def _in_string(args):
+    """Does this JSON text end inside a string?"""
+    q = esc = False
+    for ch in args:
+        if esc:
+            esc = False
+        elif ch == "\\":
+            esc = q
+        elif ch == '"':
+            q = not q
+    return q
+
+
+def _whole(args):
+    """Is this a complete JSON object (nothing missing, nothing after it)?"""
+    args = args.strip()
+    try:
+        v, end = _DEC.raw_decode(args)
+    except ValueError:
+        return False
+    return isinstance(v, dict) and end == len(args)
+
+
 class NemoChonk:
     name = "nemochonk"
+    no_grammar = True  # nc_server cannot constrain a reply: serve.py checks a strict schema and asks again instead
+
+    @staticmethod
+    def force(fn=None):
+        """How a reply that must be a call opens (tool_choice required, or a function's name), in the model's own markup."""
+        return TC + (fn + ARGS if fn else "")
 
     def template_kwargs(self, kw):
         kw = dict(kw)
@@ -59,7 +91,15 @@ class NemoChonk:
         return kw
 
     def prompt(self, text, kw):
-        return text + "[THINK][/THINK]" if kw.get("_nc_nothink") else text
+        if not kw.get("_nc_nothink"):
+            return text
+        # Thinking off opens every reply with a closed, empty think block. Shown again before the conversation's earlier
+        # replies, the next prompt is exactly what the engine already holds, and it reads the new turn only. Without it a
+        # second turn read the whole previous reply again (25 Dec 2026: 64 agents waited 6.3 s for a first token).
+        # INFERD_NC_THINK_HISTORY=0: the template's own history.
+        if _THINK_HISTORY:
+            text = _REPLY_START.sub(r"\1[THINK][/THINK]", text)
+        return text + "[THINK][/THINK]"
 
     def think_end(self, kw):
         """The end-of-thinking token a thinking budget appends (serve.py TB_BRIDGE); None with thinking off."""
@@ -88,6 +128,8 @@ class NemoChonk:
     def _run(self, st, piece, final):
         r, c = [], []
         b = st["buf"] + piece
+        if final and b.endswith(EOS):
+            b = b[:-len(EOS)]
         while b:
             m = _ANY.search(b)
             k = 0 if (m or final) else _hold(b)
@@ -109,7 +151,12 @@ class NemoChonk:
                 b = b[len(b) - k:] if k else ""
                 break
             tok, b = m.group(0), b[m.end():]
-            if mode in ("name", "args") and tok in (TC, EOS, THINK, ETHINK):
+            if mode == "args" and _in_string(st["call"].raw):  # a marker's text inside an argument's string is part of it
+                out = []
+                st["call"].feed(tok, out)
+                c.extend(out)
+                continue
+            if mode in ("name", "args") and tok in (TC, THINK, ETHINK):
                 self._end_call(st, c)
                 mode = "content"
             if tok == THINK:
@@ -127,10 +174,13 @@ class NemoChonk:
                     pass
                 else:
                     (r if mode == "think" else c).append(tok)
-            elif tok == EOS:
-                st["mode"] = "content" if st["mode"] != "think" else "think"
         st["buf"] = b
         if final:
+            # The engine ends a reply AT </s> and never sends its text (serve.py: "no token event carried it"), so the last call
+            # of a reply has no marker after it: it is finished when its arguments are whole JSON (25 Dec 2026: every
+            # served call was reported as incomplete_tool_call). What is no JSON at all goes out as text.
+            if st["mode"] == "args" and (_whole(st["call"].raw[len(_PRE):]) or st["call"].state == "bad"):
+                self._end_call(st, c)
             if st["mode"] == "args":  # cut off inside a call (max_tokens): an open call, never its JSON as text
                 call = st["call"]
                 if not call.sent:

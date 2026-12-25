@@ -1175,19 +1175,67 @@ _PARAM_RE = re.compile(r"<parameter=([^>\s]+)>\n?(.*?)\n?</parameter>", re.S)
 
 
 def _param_types(tools):
-    """tool name -> {parameter: JSON-schema type} from the request's tools."""
+    """tool name -> {parameter: _param_type} from the request's tools."""
     out = {}
     for t in tools or []:
         f = t.get("function", t) if isinstance(t, dict) else {}
-        props = ((f.get("parameters") or {}).get("properties") or {})
-        out[f.get("name")] = {k: (v or {}).get("type") for k, v in props.items()}
+        root = f.get("parameters") or {}
+        out[f.get("name")] = {k: _param_type(v, root) for k, v in (root.get("properties") or {}).items()}
     return out
+
+
+def _schema_types(s, root, depth=0):
+    """The JSON types a schema allows (a set), or None when it does not say."""
+    if not isinstance(s, dict) or depth > 8:
+        return None
+    if isinstance(s.get("$ref"), str) and s["$ref"].startswith("#/"):
+        t = root
+        for k in s["$ref"][2:].split("/"):
+            t = t.get(k.replace("~1", "/").replace("~0", "~")) if isinstance(t, dict) else None
+        return _schema_types(t, root, depth + 1)
+    t = s.get("type")
+    if isinstance(t, str):
+        return {t}
+    if isinstance(t, list) and t:
+        return {x for x in t if isinstance(x, str)}
+    for k in ("anyOf", "oneOf"):
+        if isinstance(s.get(k), list) and s[k]:
+            u = [_schema_types(x, root, depth + 1) for x in s[k]]
+            return None if None in u else set().union(*u)
+    if isinstance(s.get("allOf"), list) and len(s["allOf"]) == 1:
+        return _schema_types(s["allOf"][0], root, depth + 1)
+    vals = s["enum"] if isinstance(s.get("enum"), list) else [s["const"]] if "const" in s else None
+    return {_json_type(v) for v in vals} if vals else None
+
+
+def _json_type(v):
+    return "null" if v is None else "boolean" if isinstance(v, bool) else "integer" if isinstance(v, int) else \
+        "number" if isinstance(v, float) else "string" if isinstance(v, str) else "array" if isinstance(v, list) else "object"
+
+
+def _param_type(s, root):
+    """One type's name, a frozenset when the schema allows several (Optional[str] is anyOf string, null), None if it does not say."""
+    t = _schema_types(s, root)
+    return None if not t else next(iter(t)) if len(t) == 1 else frozenset(t)
 
 
 def _coerce_param(v, typ):
     """A non-string parameter's text -> its value. JSON first; then what the model writes instead (Python's True / False /
     None, single-quoted lists and dicts, "3.0" for an integer) when the schema says which type it wants, as the
     reference Qwen parsers do. Anything else stays the text it was."""
+    if isinstance(typ, frozenset):
+        # Several types: the JSON value when it is one of them, else the text when that may be a string ("123" and "1.10" for an
+        # optional string came out as numbers). A string is written as it is, so one in quotes keeps them.
+        try:
+            r = json.loads(v)
+            if not isinstance(r, str) and (_json_type(r) in typ or _json_type(r) == "integer" and "number" in typ):
+                return r
+        except ValueError:
+            if "null" in typ and v.strip() == "None":
+                return None
+        if "string" in typ:
+            return v
+        return next((r for r in (_coerce_param(v, t) for t in sorted(typ)) if not isinstance(r, str)), v)
     try:
         r = json.loads(v)
         return int(r) if typ == "integer" and isinstance(r, float) and math.isfinite(r) and r == int(r) else r  # "3.0" for an integer
@@ -1842,7 +1890,10 @@ def snap_points(tokens, images, final_turn=True):
 # again costs ~84 ms at 128k tokens, on the event loop (16 agents' turns queue behind each other). The rendered text
 # is split before each <|im_start|> (a special token, which the tokenizer splits out before BPE, so the pieces encode
 # independently) and each piece's ids are cached: a turn encodes only its new messages.
-_SEG = "<|im_start|>"
+# Mistral's prompts have no <|im_start|>: without a separator of its own Nano's whole prompt was one piece, encoded again for every
+# request (39,000 tokens: 27 ms), and earlier replies were never spliced. Split at [INST], a special token, the ids are the same
+# (25 Dec 2026: 400 of 400 mixed prompts).
+_SEG = "[INST]" if getattr(PROFILE, "name", "") == "nemochonk" else "<|im_start|>"
 _seg_cache = {}  # piece -> (ids as array('i'), retained bytes), least recently used first
 _seg_bytes = 0
 _SEG_MAX_BYTES = LIM.tokcache  # INFERD_TOKCACHE_MB
@@ -1903,7 +1954,9 @@ def gen_ids_begin(tokens):
     if not _REPLY_END or not tokens:
         return None
     start = _REPLY_END[2]
-    for i in range(len(tokens) - 1, max(-1, len(tokens) - 64), -1):
+    # Mistral's turn starts before the user's text ([INST] text [/INST] reply), so the header is as long as that text
+    # (25 Dec 2026: within 64 tokens it was never found, and one reply in five was read again as other tokens)
+    for i in range(len(tokens) - 1, max(-1, len(tokens) - (4096 if getattr(PROFILE, "name", "") == "nemochonk" else 64)), -1):
         if tokens[i] == start:
             return list(tokens[i:])
     return None
@@ -3209,10 +3262,11 @@ async def chat(req: Request):
     tc = v_tool_choice(body)  # required / a named function: the reply opens with the call's markup (thinking off)
     if tc not in (None, "none") and getattr(PROFILE, "no_force", False):  # Glimmer: the forced opening is Qwen markup
         return _echo_id(ApiError(400, f"tool_choice {tc!r} is not supported for this model; use \"auto\"").response(), xr)
+    forcer = PROFILE if hasattr(PROFILE, "force") else TOOL_DIALECT  # a profile's opening is in its model's own markup
     if tc == "required":
-        body["_force"] = TOOL_DIALECT.force()
+        body["_force"] = forcer.force()
     elif tc not in (None, "none"):
-        body["_force"] = TOOL_DIALECT.force(tc)
+        body["_force"] = forcer.force(tc)
     tr = Trace("/v1/chat/completions")
     _trace.set(tr)
     try:
@@ -3838,6 +3892,7 @@ async def complete(body, prompts=None):
     tc = v_tool_choice(body) if chat else None
     tools = body.get("tools") if chat and tc != "none" else None  # tool_choice none: tool markup stays text
     force = body.get("_force") if chat else None
+    own_force = force if hasattr(globals().get("PROFILE"), "force") else None  # the profile turns it into the tool markup, like the reply itself
     one_call = body.get("parallel_tool_calls") is False
 
     # tool_choice naming a function: that call, once (vLLM); parallel_tool_calls false: one (ToolStream filters)
@@ -3911,7 +3966,7 @@ async def complete(body, prompts=None):
                     yield piece({"role": "assistant", "content": ""},
                                 **({"prompt_token_ids": prompt.get("tokens", [])} if want_ids else {}))
                 if ts is not None and force:  # tool_choice required / named: the reply opens inside the call
-                    for d in tool_deltas(ts.feed(force)):
+                    for d in tool_deltas(ts.feed((split(state, force)[1] or "") if own_force else force)):
                         yield piece(d)
                 if echo or (not chat and body.get("echo")):
                     text0 = echo if chat else prompt.get("text") or ""
@@ -4115,7 +4170,7 @@ async def complete(body, prompts=None):
         text = tok.decode([t for t in out if t not in skip] if skip else out, skip_special_tokens=False)
         reasoning = None
         if PROFILE:
-            reasoning, text = PROFILE.final(text)
+            reasoning, text = PROFILE.final((own_force or "") + text)
         elif thinking and (sp := split_think(text, THINK_END)) is not None:
             reasoning, text = sp
             text = text.lstrip("\n")
@@ -4148,7 +4203,7 @@ async def complete(body, prompts=None):
                 choices[-1].update(prompt_token_ids=prompts[i // n].get("tokens", []), token_ids=list(out))
             continue
         calls, diag = [], None
-        if force:
+        if force and not own_force:
             text = force + text
         if tools:  # the stream's parser (ToolStream), so both paths return the same calls
             ts = ToolStream(tools, tool_only, one_call, TOOL_DIALECT)
@@ -4193,7 +4248,8 @@ async def structured_chat(body):
     plain = {k: v for k, v in body.items() if k not in ("response_format", "stream", "stream_options", "_grammar")}
     # strict: true -> constrained decoding in the engine (src/core/grammar.h), validated afterwards all the same (the grammar
     # loosens anyOf/oneOf, numeric bounds, uniqueItems...); "constrained" in the request overrides either way.
-    constrained = spec is not None and bool(policy.get("constrained", spec["strict"]))
+    # An engine without a grammar (PROFILE.no_grammar) is asked, checked and asked again, as for a schema that is not strict.
+    constrained = spec is not None and bool(policy.get("constrained", spec["strict"] and not getattr(globals().get("PROFILE"), "no_grammar", False)))
     if constrained:
         plain["_grammar"] = spec["schema"]
     if spec is None:  # {"type": "text"}
