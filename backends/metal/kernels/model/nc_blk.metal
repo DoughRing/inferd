@@ -20,12 +20,20 @@ kernel void nc_blk_pack(device const bfloat4* W [[buffer(0)]], device bfloat4* Q
   for (int i = 0; i < 8; i++) Q[o + i] = (int)n < a.N ? W[(n * (a.K / 32) + b) * 8 + i] : bfloat4(0);
 }
 
-// C [M][N] (fp32) = A [M][K] W^T for up to R rows. A threadgroup makes 8 outputs, its 8 simdgroups split K, a lane has 16
+// OUT, what a product is stored as: 0 bf16, 1 fp32, 2 bf16 through the squared ReLU (nc_relu2_f's bits: the rounded sum first)
+template <int OUT>
+inline void blk_store(device void* C, size_t at, float v, float clamp) {
+  if (OUT == 1) { ((device float*)C)[at] = v; return; }
+  if (OUT == 2) { const float r = max(clamp * precise::tanh(float(bfloat(v)) / clamp), 0.f); v = r * r; }
+  ((device bfloat*)C)[at] = bfloat(v);
+}
+
+// C [M][N] = A [M][K] W^T for up to R rows. A threadgroup makes 8 outputs, its 8 simdgroups split K, a lane has 16
 // columns of one output: a simdgroup's load is 8 rows of a block. A row's bits do not depend on R. grid ceil(N / 8), 256
 // threads
 struct BlkRun { bfloat4 v[4]; };
-template <int R>
-kernel void nc_blk_mv(device const bfloat* A [[buffer(0)]], device const bfloat* W [[buffer(1)]], device float* C [[buffer(2)]],
+template <int R, int OUT>
+kernel void nc_blk_mv(device const bfloat* A [[buffer(0)]], device const bfloat* W [[buffer(1)]], device void* C [[buffer(2)]],
                       constant NcBlk& a [[buffer(3)]], uint tg [[threadgroup_position_in_grid]],
                       uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   threadgroup float red[8][8][R];  // simdgroup, output, row
@@ -54,18 +62,18 @@ kernel void nc_blk_mv(device const bfloat* A [[buffer(0)]], device const bfloat*
   if (r >= min(R, a.M) || n >= a.N) return;
   float v = 0;
   for (int q = 0; q < 8; q++) v += red[q][e % 8][r];
-  C[(size_t)r * a.N + n] = v;
+  blk_store<OUT>(C, (size_t)r * a.N + n, v, a.clamp);
 }
-#define NC_BLK_MV(R) \
-  template [[host_name("nc_blk_mv_" #R)]] kernel void nc_blk_mv<R>(device const bfloat*, device const bfloat*, device float*, constant NcBlk&, uint, uint, uint);
-NC_BLK_MV(4) NC_BLK_MV(8)
+#define NC_BLK_MV(R, O, OUT) \
+  template [[host_name("nc_blk_mv_" #R O)]] kernel void nc_blk_mv<R, OUT>(device const bfloat*, device const bfloat*, device void*, constant NcBlk&, uint, uint, uint);
+NC_BLK_MV(4, "_b", 0) NC_BLK_MV(4, "_f", 1) NC_BLK_MV(4, "_a", 2) NC_BLK_MV(8, "_b", 0) NC_BLK_MV(8, "_f", 1) NC_BLK_MV(8, "_a", 2)
 
 // The same on the tensor units, BM rows x 32 outputs a threadgroup: matmul2d takes its rows of A and one block after the
 // other straight from memory. The threadgroup's KS simdgroups split K and are added up at the end, which keeps more loads
 // in flight. Small matrices need that (the router, 512 outputs, 64 rows, 28 layers: 0.25 ms with 8, 1.4 ms with one).
 // grid (ceil(M / BM), ceil(N / 32)), 32 KS threads
-template <int BM, int KS>
-kernel void nc_blk_mm(device bfloat* A [[buffer(0)]], device bfloat* W [[buffer(1)]], device float* C [[buffer(2)]],
+template <int BM, int KS, int OUT>
+kernel void nc_blk_mm(device bfloat* A [[buffer(0)]], device bfloat* W [[buffer(1)]], device void* C [[buffer(2)]],
                       constant NcBlk& a [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]],
                       uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   using namespace mpp::tensor_ops;
@@ -96,9 +104,10 @@ kernel void nc_blk_mm(device bfloat* A [[buffer(0)]], device bfloat* W [[buffer(
     if (m >= a.M || n >= a.N) continue;
     float v = KS > 1 ? 0.f : float(d[i]);
     if (KS > 1) for (int q = 0; q < KS; q++) v += red[(q * BM + i) * 32 + lane];
-    C[(size_t)m * a.N + n] = v;
+    blk_store<OUT>(C, (size_t)m * a.N + n, v, a.clamp);
   }
 }
-#define NC_BLK_MM(BM, KS) \
-  template [[host_name("nc_blk_mm_" #BM)]] kernel void nc_blk_mm<BM, KS>(device bfloat*, device bfloat*, device float*, constant NcBlk&, uint2, uint, uint);
-NC_BLK_MM(16, 8) NC_BLK_MM(64, 1)
+#define NC_BLK_MM1(BM, KS, O, OUT) \
+  template [[host_name("nc_blk_mm_" #BM O)]] kernel void nc_blk_mm<BM, KS, OUT>(device bfloat*, device bfloat*, device void*, constant NcBlk&, uint2, uint, uint);
+#define NC_BLK_MM(BM, KS) NC_BLK_MM1(BM, KS, "_b", 0) NC_BLK_MM1(BM, KS, "_f", 1) NC_BLK_MM1(BM, KS, "_a", 2)
+NC_BLK_MM(16, 8) NC_BLK_MM(32, 4) NC_BLK_MM(64, 1)

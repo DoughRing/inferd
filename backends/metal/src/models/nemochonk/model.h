@@ -461,14 +461,14 @@ struct Model {
     }
   }
   // ---- NC_BLK: bf16 matrices in blocks of 32 outputs x 64 columns (kernels/model/nc_blk.metal), made at start in place of
-  // the checkpoint's rows (same values, same size). 1: the output head and the router
+  // the checkpoint's rows (same values, same size). 1: the output head and the router; 2: every bf16 matrix but the embedding
   std::set<const void*> blks;  // the buffers in that layout
   void blk_init() {
     if (!knob::i(KN::NC_BLK)) return;
     if (!g.nax) { fprintf(stderr, "nemochonk: NC_BLK is off: this GPU has no neural accelerators\n"); return; }
     auto conv = [&](id<MTLBuffer> W, int N, int K) -> id<MTLBuffer> {
       if (K % 64) return W;  // stays in rows, on the kernels for them
-      const NcBlk a{0, N, K};
+      const NcBlk a{0, N, K, 0};
       const int Np = (N + 31) / 32 * 32;
       id<MTLBuffer> q = bufb((size_t)Np * K * 2);
       at_start("NC_BLK", [&](Enc& e) {
@@ -479,24 +479,39 @@ struct Model {
       blks.insert((__bridge const void*)q);
       return q;
     };
-    head = conv(head, cfg.V, cfg.D);
-    for (Layer& y : Ls) if (y.b.ffn == 'E') y.gate = conv(y.gate, cfg.E, cfg.D);
-    if (has_mtp) mtp.gate = conv(mtp.gate, cfg.E, cfg.D);
+    const int D = cfg.D;
+    const bool all = knob::i(KN::NC_BLK) > 1;
+    auto layer = [&](Layer& y) {
+      if (y.b.ffn == 'E') y.gate = conv(y.gate, cfg.E, D);
+      if (!all) return;
+      y.Wp = conv(y.Wp, y.np, D);
+      y.Wo = conv(y.Wo, D, y.b.mixer == 'M' ? cfg.gH * cfg.dv : cfg.H * cfg.Dh);
+      if (y.b.mixer == '*') { y.ixq = conv(y.ixq, cfg.ixH * 128, D); y.ixkw = conv(y.ixkw, 128 + cfg.ixH, D); }
+      if (!y.b.ffn) return;
+      y.W1 = conv(y.W1, y.f1, D);
+      y.W2 = conv(y.W2, D, y.f1);
+      if (y.b.ffn == 'E') { y.down = conv(y.down, cfg.Lat, D); y.up = conv(y.up, D, cfg.Lat); }
+    };
+    head = conv(head, cfg.V, D);
+    for (Layer& y : Ls) layer(y);
+    if (has_mtp) { layer(mtp); if (all) mtp_lin = conv(mtp_lin, D, 2 * D); }
     fprintf(stderr, "nemochonk: NC_BLK=%d: %zu matrices in blocks\n", knob::i(KN::NC_BLK), blks.size());
   }
-  // C [M][N] (fp32) = A [M][K] W^T, W in blocks. Up to 8 rows on simdgroups (a step that verifies a draft for each of 4
-  // requests has the bits of a one-row step), more on the tensor units. There a small matrix keeps tiles of 16 rows for
-  // longer: they keep more cores busy (the router at 64 rows, 28 layers: 0.25 ms against 2.3)
-  void blk_mm(Enc& e, id<MTLBuffer> A, id<MTLBuffer> W, BufRef C, int M, int N, int K) {
-    const NcBlk a{M, N, K};
-    if (M <= 8) {
-      e.k(M <= 4 ? "nc_blk_mv_4" : "nc_blk_mv_8").buf(0, A).buf(1, W).buf(2, C).args(3, a);
-      e.groups(MTLSizeMake((N + 7) / 8, 1, 1), MTLSizeMake(256, 1, 1));
-      return;
-    }
-    const int R = M <= 16 || (N <= 1024 && M <= 256) ? 16 : 64;
-    e.k(R == 16 ? "nc_blk_mm_16" : "nc_blk_mm_64").buf(0, A).buf(1, W).buf(2, C).args(3, a);
-    e.groups(MTLSizeMake((M + R - 1) / R, (N + 31) / 32, 1), MTLSizeMake(R == 16 ? 256 : 32, 1, 1));
+  // C [M][N] = A [M][K] W^T, W in blocks; out 0 bf16, 1 fp32, 2 bf16 through the squared ReLU. The kernel goes by rows and
+  // outputs, from the time of every matrix of the model at 1-2,048 rows. Up to 8 rows on simdgroups (a step that verifies a
+  // draft for each of 4 requests has the bits of a one-row step), more on the tensor units. Tiles of 64 rows read the
+  // weights least often, which prompts and the two widest matrices need; smaller ones leave work for every core (64 rows, all
+  // layers: router 0.25 ms on 16-row tiles, 2.3 on 64-row tiles; shared expert 1.7 ms on 32, 5.5 on 64)
+  void blk_mm(Enc& e, id<MTLBuffer> A, id<MTLBuffer> W, BufRef C, int M, int N, int K, int out) {
+    const NcBlk a{M, N, K, cfg.clamp};
+    const int i = M <= 4 ? 0 : M <= 8 ? 1 : M <= 16 || (N <= 1024 && M <= 256) ? 2 : M <= 128 && N < 16384 ? 3 : 4;
+    static const char* const nm[5][3] = {{"nc_blk_mv_4_b", "nc_blk_mv_4_f", "nc_blk_mv_4_a"}, {"nc_blk_mv_8_b", "nc_blk_mv_8_f", "nc_blk_mv_8_a"},
+                                         {"nc_blk_mm_16_b", "nc_blk_mm_16_f", "nc_blk_mm_16_a"}, {"nc_blk_mm_32_b", "nc_blk_mm_32_f", "nc_blk_mm_32_a"},
+                                         {"nc_blk_mm_64_b", "nc_blk_mm_64_f", "nc_blk_mm_64_a"}};
+    e.k(nm[i][out]).buf(0, A).buf(1, W).buf(2, C).args(3, a);
+    if (i < 2) { e.groups(MTLSizeMake((N + 7) / 8, 1, 1), MTLSizeMake(256, 1, 1)); return; }
+    const int R = 4 << i;
+    e.groups(MTLSizeMake((M + R - 1) / R, (N + 31) / 32, 1), MTLSizeMake(i == 2 ? 256 : i == 3 ? 128 : 32, 1, 1));
   }
 
   // ---- dispatch helpers
@@ -513,7 +528,7 @@ struct Model {
       e.groups(MTLSizeMake(1, (N + 7) / 8, M), MTLSizeMake(32, 2, 1));
       return;
     }
-    if (blks.count((__bridge const void*)W)) { blk_mm(e, A, W, BufRef(C, coff), M, N, K); return; }
+    if (blks.count((__bridge const void*)W)) { blk_mm(e, A, W, BufRef(C, coff), M, N, K, f32out ? 1 : 0); return; }
     // the fixed-order row kernel up to row_max rows (NC_ROW_MAX, default 16: 16 rows on MLX's GEMM ran 20 ms a step
     // against ~9 for one weight read): every row then computes what a one-row decode does (D16: the same f32 sums in
     // another order than the GEMM's; 9-32-row steps change bits, 1-8-row and prefill chunks do not)
@@ -579,6 +594,13 @@ struct Model {
     NcAct a{n, cols, cols, cfg.clamp};
     e.k(rnd ? "nc_relu2_r" : "nc_relu2_f").buf(0, X).args(1, a);
     e.threads(MTLSizeMake(cols, n, 1), MTLSizeMake(256, 1, 1));
+  }
+
+  // an FFN's first matrix and its activation: fn -> ffh (in one kernel when the matrix is in blocks)
+  void ffn_up(Enc& e, const Layer& y, int T) {
+    if (blks.count((__bridge const void*)y.W1) && !(y.qW1.w && T <= 8)) { blk_mm(e, fn, y.W1, ffh, T, y.f1, cfg.D, 2); return; }
+    lin(e, fn, y.W1, ffh, T, y.f1, cfg.D, false, 0, &y.qW1);
+    relu2(e, ffh, T, y.f1, false);
   }
 
   // NC_GDP_BLK (lane pf082m): RS * 100 + TB, the blocked same-bits scan for prefill steps (0 = nc_gdp_scan)
@@ -964,8 +986,7 @@ struct Model {
         if (two) e.rec = &chain[1];
         if (moe_l) moe(e, y, T);  // routed -> u1
         if (two) e.rec = &chain[0];
-        lin(e, fn, y.W1, ffh, T, y.f1, cfg.D, false, 0, &y.qW1);
-        relu2(e, ffh, T, y.f1, false);
+        ffn_up(e, y, T);
         lin(e, ffh, y.W2, u0, T, cfg.D, y.f1, false, 0, &y.qW2);
         if (two) e.beside(chain[0], chain[1]);
         next_reads(y.fc, u0, moe_l ? u1 : nil);
@@ -1205,8 +1226,7 @@ struct Model {
         e.groups(MTLSizeMake(n, 1, 1), MTLSizeMake(256, 1, 1));
       }
       moe(e, y, n);  // routed -> u1
-      lin(e, fn, y.W1, ffh, n, y.f1, D, false, 0, &y.qW1);
-      relu2(e, ffh, n, y.f1, false);
+      ffn_up(e, y, n);
       lin(e, ffh, y.W2, u0, n, D, y.f1, false, 0, &y.qW2);
       e.k("nc_resid").buf(0, mres).buf(1, u0).buf(2, u1).args(3, add2);
       e.threads(MTLSizeMake(n * D, 1, 1), MTLSizeMake(256, 1, 1));

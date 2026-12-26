@@ -17,6 +17,9 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 - **NemoChonk on the Mac, `NC_BLK=1` (opt-in): the output head and the router are read once a step**, not once per 8 rows. Both are laid
   out at start in blocks of 32 outputs x 64 columns (same weights, no extra memory). Mac Studio M5 Ultra, 64 GPU cores: 16 / 64 / 128
   agents 287 / 640 / 825 -> 306 / 751 / 1,007 tok/s, prompts +4%. The same fp32 sums in another order, so not the same bits.
+- **`NC_BLK=2` (opt-in): every bf16 matrix of NemoChonk in those blocks**, not only the output head and the router. From 9 rows on they
+  all run on the tensor units, in tiles that keep every core busy: 4 / 16 / 64 / 128 agents 176 / 287 / 640 / 825 -> 198 / 458 / 812 /
+  1,053 tok/s. Prompts +2% (`NC_BLK=1` alone: +4%). Not the same bits either.
 
 ### Changed
 - **NemoChonk with the MTP head: the drafter computes a row only as far as it is used** (Mac): rows that give no draft, all of a prompt's but
