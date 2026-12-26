@@ -1555,11 +1555,24 @@ struct Model {
   void load_state(int s, const std::vector<char>& in) {
     if (spec_depth) npend[s] = 0;
     const size_t C = cfg.convC(), cb = 3 * C * 4, sb = (size_t)cfg.gH * cfg.dv * cfg.dk * 4;
-    const char* o = in.data();
-    for (int i = 0; i < nG; i++) {
-      memcpy((char*)cst[i].contents + (size_t)s * cb, o, cb); o += cb;
-      memcpy((char*)sst[i].contents + (size_t)s * sb, o, sb); o += sb;
-    }
+    fpick::par_rows(nG, [&](size_t i) {
+      memcpy((char*)cst[i].contents + (size_t)s * cb, in.data() + i * (cb + sb), cb);
+      memcpy((char*)sst[i].contents + (size_t)s * sb, in.data() + i * (cb + sb) + cb, sb);
+    });
+  }
+  // slot dst goes on after the first npos rows of slot src (KvPool::share); its recurrent state is the caller's to load
+  void share(int src, int dst, int npos) {
+    std::pair<int, int> c;
+    if (!pool.share(src, dst, npos, c)) { fprintf(stderr, "nemochonk: no K/V block for slot %d\n", dst); exit(1); }
+    if (c.first < 0) return;
+    auto rows = [&](const std::vector<id<MTLBuffer>>& bufs, size_t row) {  // row: bytes
+      const size_t block = KvPool::kPos * row;
+      for (id<MTLBuffer> b : bufs) memcpy((char*)b.contents + c.second * block, (char*)b.contents + c.first * block, npos % KvPool::kPos * row);
+    };
+    rows(kc, cfg.Dh * (kv8 ? 1 : 2)); rows(vc, cfg.Dh * (kv8 ? 1 : 2));
+    if (kv8) { rows(ksc, 4); rows(vsc, 4); }
+    rows(ixk, 128 * (ixq == 0 ? 4 : ixq == 1 ? 2 : 1));
+    if (ixq == 2) rows(ixs, 4);
   }
 };
 

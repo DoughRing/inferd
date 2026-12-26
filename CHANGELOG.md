@@ -64,6 +64,13 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   contexts up to 262,144 start in 109 GiB with `--kv 40`. A request starts when its prompt fits; idle conversations give their
   memory back first, then the newest request is preempted and starts again later. Replies are the same bit for bit, except after a
   text had to be read again: a reply that was written token by token is then read in larger steps, which round otherwise.
+- **NemoChonk on the Mac: a text that several prompts begin with is read and held once** (with `--kv`; `NC_KV_SHARE=0` turns it
+  off): a request could go on only from what its own idle slot held. Now it goes on from the longest snapshot its prompt begins
+  with, in any slot, and waits for a request that is still reading the same text (`FANOUT_MIN`, `SNAP_BRANCH_MIN`, as for the
+  other models). Mac Studio M5 Ultra, 64 GPU cores: 8 agents on one document of 32k tokens have all answered after 14 s instead of
+  104, 128 agents after 26 s instead of 29 minutes. Same tokens and logprobs, except where a prompt's last chunk has under 17 rows
+  with or without the shared start: those rows run on other kernels and round otherwise, as they already did when a prompt went on
+  from what its slot had cached.
 
 ### Changed
 - **NemoChonk with the MTP head: the drafter computes a row only as far as it is used** (Mac): rows that give no draft, all of a prompt's but

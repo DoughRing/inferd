@@ -150,6 +150,7 @@ def port_server():
            ('#include "../src/core/server_loop.h"', '#include "../../../metal/src/core/server_loop.h"'),
            ('#include "../src/models/nemochonk/draft_policy.h"', '#include "../../../metal/src/models/nemochonk/draft_policy.h"'),
            ('#include "../src/models/nemochonk/model.h"', '#include "../src/nc_model.h"'),
+           ('#include "../src/models/nemochonk/prefix.h"', '#include "../../../metal/src/models/nemochonk/prefix.h"'),
            ('    const json::Value params = json::parse(ps.str());', '    const std::string ptxt = ps.str();\n    const JVal params = JParse(ptxt).parse();'),
            ('e.iter = [&](const std::function<void()>& body) { @autoreleasepool { body(); } };', 'e.iter = [&](const std::function<void()>& body) { body(); };'),
            # NC_PF_IDLE auto (pf082m): the machine's memory from sysconf (a Spark: 128 GB -> 2048; run_nc.sh sets 4096)

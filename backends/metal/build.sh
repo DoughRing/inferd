@@ -139,6 +139,7 @@ clang++ -std=c++20 -O2 -Isrc tools/sampler_test.cc -o build/sampler_test  # host
 clang++ -std=c++20 -O2 -Isrc tools/fast_pick_test.cc -o build/fast_pick_test  # host-only: fast_pick.h vs the loops and the sort it replaced
 clang++ -std=c++20 -O2 -Isrc tools/draft_policy_test.cc -o build/draft_policy_test  # host-only: when NemoChonk's drafts pay, on made-up machines
 clang++ -std=c++20 -O2 -Isrc tools/kv_pool_test.cc -o build/kv_pool_test  # host-only: NemoChonk's K/V blocks against a plain model
+clang++ -std=c++20 -O2 -Isrc tools/prefix_test.cc -o build/prefix_test  # host-only: where nc_server starts a prompt, against plain searches
 clang++ -std=c++20 -O2 -Isrc tools/seed_test.cc -o build/seed_test  # host-only: unseeded requests draw lproc::fresh_seed() per process (0.8.2); explicit and logged seeds replay
 clang++ -std=c++20 -O2 -Isrc tools/srvloop_test.cc -o build/srvloop_test  # host-only: srv::serve with a stub engine over a socketpair (Phase D S5; each server's shape: S6)
 clang++ -std=c++20 -O2 -fobjc-arc -framework Foundation -Isrc tools/schedloop_test.mm -o build/schedloop_test  # host-only: server.mm's SchedulerEngine vs 249ba8e's loop on the real Scheduler (stub model, Phase D S8)

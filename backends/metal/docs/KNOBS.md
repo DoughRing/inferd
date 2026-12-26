@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 715 knobs: 59 same-bits, 129 bit-changing, 289 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 90 experimental, 148 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 716 knobs: 59 same-bits, 129 bit-changing, 290 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 90 experimental, 148 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -157,7 +157,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `NC_DRAFT_HEAD` | bit-changing | all | 0 | 0 | 0 | 0 | NemoChonk Nano (Mac), MTP on: drafts come from a copy of the output head with one bit a weight (101 MB, made at start), whose best 256-1,024 candidates the real rows score; every token still comes from the full head. A drafter pass for 1 / 8 / 64 requests 2.3 -> 1.1, 3.6 -> 2.4, 18.4 -> 5.9 ms; with... |
 | `NC_DRAFT_COPY` | bit-changing | all | 0 | 0 | 0 | 0 | nc_server (NemoChonk), MTP on: when a request's last 8 tokens stood earlier in it, up to 7 of the tokens that followed there are its drafts, if they are worth more than the drafter's (src/core/copydraft.h; how often copies stay is learned by the length of the match). They cost no drafter pass, and a... |
 
-## perf (297)
+## perf (298)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -436,6 +436,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `SNAP_KEEP_PE` | same-bits | all | 0 | 0 | 0 | 0 | keep the newest prompt-end snapshot of each cached chain out of redundant eviction (and last in the any-snapshot fallback): a follow-up whose re-rendered history diverges inside the previous reply then resumes at the previous prompt's end instead of re-prefilling the whole context (fn-decode c38; ho... |
 | `DS_XQMV_MR` | same-bits | deepseek | 1 | 1 | 1 | 1 | DeepSeek ds_xqmv: 0 keeps 8 pairs an expert in the accumulators; any other value (or unset) sizes them for the call's rows (2 / 4 / 8; IDEAS #59, same bits) |
 | `Q4_BLOCK_CAP` | bit-changing? | all | 8 | 8 | 8 | 8 | DFlash2 on Qwen4-35B-A3B: the most rows of a draft block (0.7.1 capped it at 8 for a verify bug found to be the PLE n-gram ids, q4-single 6 Dec) |
+| `NC_KV_SHARE` | bit-changing? | all | 1 | 1 | 1 | 1 | nc_server (NemoChonk, Mac) with NC_KV_GIB: a text that several prompts begin with is read and held once: a request goes on from the longest snapshot its prompt begins with, in any slot, waits for one that is reading FANOUT_MIN tokens more of the same text, and where it leaves a text in memory (SNAP_... |
 | `NC_TOPK_SG` | bit-changing? | all | 1 | 1 | 1 | 1 | NemoChonk (Mac): the router's top-k over 512 experts on one simdgroup a row instead of a threadgroup of 512 threads; the same picks, order and weights (same bits: every logit at 1-2,048 rows); 0 = nc_topk |
 | `NC_GROUP_MAX` | bit-changing? | all | 2 | 2 | 2 | 2 | NemoChonk (Mac): group decode rows' experts (ds_xqmv) only in steps of <= this many grouped rows; same bits. +6% one row, -5% at 4-32 agents |
 | `NC_SORT_NAX` | bit-changing? | all | 1 | 1 | 1 | 1 | NC_SORT_MIN path: 1 NAX gather_qmm, 0 MLX's simdgroup-matrix gather_qmm (slower) |

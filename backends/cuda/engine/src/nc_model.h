@@ -98,6 +98,7 @@ struct Model {
   const int ixq = getenv("NC_IXQ") ? atoi(getenv("NC_IXQ")) : 0;
   size_t kv_bytes_per_token() const;
   KvPool pool;  // the Mac's NC_KV_GIB: here without a budget, so what nc_server does with it does nothing
+  void share(int, int, int) {}
   // scratch
   float *S = nullptr, *CV = nullptr, *Qn = nullptr, *Kn = nullptr, *Bt = nullptr, *G = nullptr, *O = nullptr, *rl = nullptr,
         *wt = nullptr, *logits = nullptr;
