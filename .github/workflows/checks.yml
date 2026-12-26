@@ -64,7 +64,8 @@ jobs:
           # sampler_test (libstdc++'s partial_sort orders ties differently from the Mac golden draws: a decision for
           # R8) and gguf_fuzz_test (formats/gguf.h uses libdispatch) are Mac-only for now. Under g++ ASan on this runner
           # grammar_test took > 12 min, snapgap_test 49 min and route_test > 5 h (the job's 6 h limit cancelled run
-          # 50619352295), so the scheduler / routing simulations run optimised without sanitizers here; macOS runs every
+          # 50619352295), and fast_pick_test > 7 min (an aarch64 Linux box, 26 Dec), so the scheduler / routing
+          # simulations and the fast_pick scans run optimised without sanitizers here; macOS runs every
           # test under ASan (host-tests.yml). The parser, socket and SSD-tier tests keep ASan + UBSan.
           mkdir -p build
           SAN="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
@@ -72,7 +73,7 @@ jobs:
           for t in json_test lproc_test spill_test registry_test srvproto_test srvconn_test srvloop_test seed_test; do
             g++ -std=c++20 $SAN -ffp-contract=off -pthread -Isrc tools/$t.cc -o build/$t; run $t
           done
-          for t in snapgap_test mtp_table_test route_test kvelastic_test; do
+          for t in snapgap_test mtp_table_test route_test kvelastic_test fast_pick_test; do
             g++ -std=c++20 -O2 -ffp-contract=off -pthread -Isrc tools/$t.cc -o build/$t; run $t
           done
       - name: JSON parser tests (src/json.h, ASan + UBSan)
