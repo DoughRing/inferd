@@ -3,6 +3,7 @@
 #pragma once
 
 struct NcMv { int M, N, K, lda, ldc; };  // bf16 GEMV: C[m][n] = sum_k A[m][k] W[n][k]
+struct NcBlk { int M, N, K; };            // the same product, rows packed, W in blocks (nc_blk.metal)
 // Wide residual (3 streams, f32 [T][3][D]): read = sum_s rw[s] S[s], then RMS norm x w -> bf16 [T][D]
 struct NcRead { int T, D; float eps, r0, r1, r2; };
 // write: S[s] = S[s] ret[s] + wr[s] (U0 + U1), U0 / U1 bf16 [T][D] (n_upd 1 or 2)

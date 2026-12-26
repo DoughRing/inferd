@@ -13,6 +13,11 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+### Added
+- **NemoChonk on the Mac, `NC_BLK=1` (opt-in): the output head and the router are read once a step**, not once per 8 rows. Both are laid
+  out at start in blocks of 32 outputs x 64 columns (same weights, no extra memory). Mac Studio M5 Ultra, 64 GPU cores: 16 / 64 / 128
+  agents 287 / 640 / 825 -> 306 / 751 / 1,007 tok/s, prompts +4%. The same fp32 sums in another order, so not the same bits.
+
 ### Changed
 - **NemoChonk with the MTP head: the drafter computes a row only as far as it is used** (Mac): rows that give no draft, all of a prompt's but
   its last, leave their keys and values and skip the drafter's attention, experts and feed-forward. Same replies. Mac Studio M5 Ultra,

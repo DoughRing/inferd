@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 703 knobs: 59 same-bits, 119 bit-changing, 287 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 90 experimental, 148 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 704 knobs: 59 same-bits, 120 bit-changing, 287 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 90 experimental, 148 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -23,7 +23,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `FN_ATTN_P16` | 0 | 0 | 1 | 0 | bit-changing | flash-next | Flash-Next attn_fn (decode / verify rows, QSA tiles): bf16 P instead of the hi/lo split (PPrec HiLo, the exact default since 22 Nov); on in `legacy` |
 | `FN_ROUTER_BF16` | 0 | 0 | 1 | 0 | bit-changing | flash-next | Flash-Next prefill (>= FN_ROUTER_GEMM rows): bf16 router logits (the bf16 GEMM) instead of fp32 (split-K GEMM, fp32 out, as decode); on in `legacy` |
 
-## correctness (119)
+## correctness (120)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -142,6 +142,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `NC_MOE_PERPAIR` | bit-changing | all | 0 | 0 | 0 | 0 | NemoChonk: 1 = routed experts per pair everywhere (no grouping); same bits |
 | `NC_ROW_MAX` | bit-changing | all | 16 | 16 | 16 | 16 | NemoChonk (Mac): bf16 linears of 9..N-row steps on the fixed-order row kernel instead of MLX's GEMM (D16 reorder, KL-gated). B=16 254 -> 282 tok/s; 8 = the old route |
 | `NC_SORT_MIN` | bit-changing | all | 17 | 17 | 17 | 17 | NemoChonk (Mac, NAX): steps of >= N rows run routed experts sorted by expert on MLX's gather_qmm (D16 reorder, KL-gated); 4k prefill 1,125 -> 2,919 tok/s |
+| `NC_BLK` | bit-changing | all | 0 | 0 | 0 | 0 | OPT-IN: NemoChonk (Mac, NAX): bf16 matrices in blocks of 32 outputs x 64 columns instead of rows, made at start in place of the originals (no extra memory), read once for all rows of a step. 1: the output head and the router. The same weights and fp32 sums in another order (D16 reorder, KL-gated) |
 | `NC_GDP_CHUNK` | bit-changing | all | 0 | 0 | 0 | 0 | NemoChonk (Mac): prefill GDP scan (steps of >= 32 rows, no tape) in the chunked WY form (nc_gdpc_prep: every chunk in parallel; nc_gdpc_scan: chunks in order); value TC * 10 + RS (TC 4 / 8 tokens a chunk, RS 1 / 2 / 4 threadgroups over the value rows), 0 = nc_gdp_scan. A REORDER: D16-gated, opt-in u... |
 | `NC_FUSE` | bit-changing | all | 1 | 1 | 1 | 1 | NemoChonk (Mac): fuse each wide-residual write with the next reads; same bits |
 | `NC_MOE_MMA` | bit-changing | all | 1 | 1 | 1 | 1 | NemoChonk (Spark): prefill-row routed experts on the tensor cores (k_xmma: bf16 mma of the exactly dequantised MXFP4 weights, f32 sums in another order; a reorder, KL-gated). 0 = per-pair GEMV |
