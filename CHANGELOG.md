@@ -35,6 +35,10 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 - **NemoChonk with the MTP head: fewer good drafts after a request that ended with its first token** (Mac and DGX Spark): the drafter then
   read the prompts behind it in the same step with one another's hidden states. No token was wrong; of the drafts of three such
   requests 61% were kept, now 71%.
+- **`run.sh` took NemoChonk starts for smaller than they are**: by 1 GiB, on Macs with 192 GB or more by 3 to 5 (more with contexts over
+  65,536: 33 at 1M). Its estimate did not count the 2,048 or 8,192 rows that a prompt step may have since 0.8.1 and 0.8.2
+  (`NC_PF_IDLE`). Default starts stay as they were. Sizes set by hand that fitted only because of this are now refused
+  (`--over-budget` starts them anyway).
 
 ## [0.8.3] - 2026-12-28
 
