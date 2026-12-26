@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 708 knobs: 59 same-bits, 124 bit-changing, 287 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 90 experimental, 148 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 710 knobs: 59 same-bits, 125 bit-changing, 288 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 90 experimental, 148 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -23,7 +23,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `FN_ATTN_P16` | 0 | 0 | 1 | 0 | bit-changing | flash-next | Flash-Next attn_fn (decode / verify rows, QSA tiles): bf16 P instead of the hi/lo split (PPrec HiLo, the exact default since 22 Nov); on in `legacy` |
 | `FN_ROUTER_BF16` | 0 | 0 | 1 | 0 | bit-changing | flash-next | Flash-Next prefill (>= FN_ROUTER_GEMM rows): bf16 router logits (the bf16 GEMM) instead of fp32 (split-K GEMM, fp32 out, as decode); on in `legacy` |
 
-## correctness (124)
+## correctness (125)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -151,8 +151,9 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `NC_MOE_MMA_DECODE_MIN` | bit-changing | all | 160 | 160 | 160 | 160 | NemoChonk (Spark): a step whose decode rows carry at least this many expert pairs (160 = 16 decoders) runs them on the tensor-core experts too (k_xmma: a reorder, through the formal D10 gate 18 Dec; never in a verify step); 0 = decode rows always on the per-pair arithmetic |
 | `NC_ATT_CHUNK` | bit-changing | all | 0 | 0 | 0 | 0 | OPT-IN: NemoChonk-Nano (Mac, NAX): attention over a row's keys in chunks of 128 side by side, all heads from one read of their K / V rows on the tensor units, for up to 2,048 keys (all of them, or the indexer's). fp32 sums in another order, softmax weights as halves (D16 reorder, KL-gated) |
 | `NC_IX_MMA` | bit-changing | all | 0 | 0 | 0 | 0 | OPT-IN: NemoChonk (Mac, NAX): the DSA indexer's scores for a prompt chunk's rows (sequences of 16 rows or more in a step) on the tensor units, 16 rows x 32 keys a tile. fp32 sums in another order (D16 reorder, KL-gated: another key can be picked at the edge of the top 2,048) |
+| `NC_PF_TURNS` | bit-changing | all | 0 | 0 | 0 | 0 | nc_server (NemoChonk): while requests decode, prompts are read in steps of their own of up to NC_PF_CHUNK rows, and decode steps get at least N% of the time; 0 = one step for both (0.8.2; with the MTP head: prompts first). A prompt that fits in a step is read whole, and its last rows (under 17) are ... |
 
-## perf (296)
+## perf (297)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -449,7 +450,8 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `NC_SNAP_SYS` | bit-changing? | all | 4096 | 4096 | 4096 | 4096 | nc_server (NemoChonk): a leading system prompt of >= N tokens gets a prefill chunk boundary and a state snapshot at its end, so a prompt with the same system prompt and a different question (a document pack after its warm) resumes there; slots holding one are reused last; no snapshot when the chunk ... |
 | `NC_PF_SHORT` | bit-changing? | all | 32768 | 32768 | 32768 | 32768 | nc_server (NemoChonk): requests with at most N prompt tokens left to prefill take a round's prefill budget first, fewest left first; longer ones follow in arrival order (host only: same bits per request; one request alone is unchanged). 0 = arrival order for all (0.8.0) |
 | `NC_PF_IDLE` | bit-changing? | all | -1* | -1* | -1* | -1* | nc_server (NemoChonk): prefill rows in a round with no request decoding (larger chunks read the routed experts' weights fewer times; rows compute the same in any chunk size); 0 = prefill_rows. 8192 costs ~5.7 GiB more scratch on Nano (59.5 -> 65.2 GiB allocated) for +7-10% served prefill on a Mac St... |
-| `NC_PF_FLOOR` | bit-changing? | all | 128 | 128 | 128 | 128 | nc_server (NemoChonk), NC_PF_SHORT: the oldest longer prefill still gets this many rows a round while short ones go first (no starvation) |
+| `NC_PF_FLOOR` | bit-changing? | all | 128 | 128 | 128 | 128 | nc_server (NemoChonk), NC_PF_SHORT: the oldest longer prefill still gets this many rows a round while short ones go first (no starvation); under NC_PF_TURNS the same share of all prompt steps, in whole prefill_rows (128 of 512: 512 rows of every step of 2,048, of every second one of 1,024) |
+| `NC_PF_CHUNK` | bit-changing? | all | 2048 | 2048 | 2048 | 2048 | nc_server (NemoChonk), NC_PF_TURNS: prompt rows a step while requests decode (at least prefill_rows, at most NC_PF_IDLE). 1024 instead of 2048: longest pause of a reply 0.75 -> 0.46 s, that prompt's first token 11.3 -> 12.7 s |
 | `NC_KEEPALIVE_S` | bit-changing? | all | 30 | 30 | 30 | 30 | nc_server (NemoChonk): a request still prefilling gets a keepalive event every N s, so the front end's INFERD_EVENT_TIMEOUT never abandons a long cold prompt; 0 = none (0.8.0) |
 | `NC_EARLY_COMMIT` | bit-changing? | all | 1 | 1 | 1 | 1 | NemoChonk (Mac): a step goes to the GPU in three parts while the CPU encodes it (the first block, the next seven, the rest), and the command buffers of the later parts do not retain what they bind; same bits; 0 = one command buffer a step |
 

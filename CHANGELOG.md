@@ -34,6 +34,13 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 - **NemoChonk on the Mac, `NC_GDP_SUM4=2` (opt-in): a faster gated-delta scan for prompts**: four running sums a dot product, and the
   next tokens loaded while the current ones are computed. Prompts of 8k / 32k tokens 3,627 / 3,229 -> 4,198 / 3,707 tok/s. Another
   order of sums, so not the same bits.
+- **NemoChonk: prompts and replies in turns** (`NC_PF_TURNS=15`, off by default): `nc_server` put 512 prompt rows into every decode
+  step while a prompt was read, and with drafting on stopped decoding until it was read. Now prompts get steps of their own (up to
+  `NC_PF_CHUNK` = 2,048 rows) and the decode steps at least that percentage of the time. Mac Studio M5 Ultra, 64 GPU cores, beside a
+  25,600-token prompt: eight agents write 5.2 tok/s each instead of 4.6, three drafting ones 8.6 instead of 0.3, and the prompt's first
+  token comes after 9.8 s instead of 11.7. With 24 agents at work replies are 18% faster, and prompts of 8,000 to 30,000 tokens have
+  their first token after 12 s instead of 18 (median). A reply's longest pause grows from 0.27 to 0.86 s. A higher percentage makes
+  replies faster and long prompts wait longer. With up to 8 requests decoding, what is read beside a reply no longer changes its bits.
 
 ### Changed
 - **NemoChonk with the MTP head: the drafter computes a row only as far as it is used** (Mac): rows that give no draft, all of a prompt's but

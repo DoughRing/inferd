@@ -131,25 +131,56 @@ int main(int argc, char** argv) {
     // round (so it runs at >= NC_PF_FLOOR / prefill_rows of its FIFO speed, and at full speed again once the short ones
     // are through, each within NC_PF_SHORT / (prefill_rows - NC_PF_FLOOR) rounds). NC_PF_SHORT=0: arrival order (0.8.0).
     const int pf_short = knob::i(KN::NC_PF_SHORT), pf_floor = std::min(knob::i(KN::NC_PF_FLOOR), pf_rows);
+    // NC_PF_TURNS=N (percent; 0 = off: one step for both, as in 0.8.2): while requests decode, prompts are read in steps of their own of
+    // up to NC_PF_CHUNK rows, and after each the decode steps get N% of the time before the next. In one step for both, every
+    // decoding request waits for 512 prompt rows a token, and prompts are read in small steps (512 rows: 2,550 tok/s, 2,048 rows:
+    // 3,410); with drafting on, nobody decoded until the prompts were read. Mac Studio M5 Ultra, N = 15, a 25,600-token prompt beside
+    // 8 agents: 4.6 -> 5.2 tok/s each, beside 3 that draft 0.3 -> 8.6, and its first token after 9.8 s instead of 11.7. Decode steps then
+    // have the same rows whether a prompt is being read or not, so replies do not depend on that either.
+    // A follow-up should not need several turns (48 agents in a closed loop: 2.2 s to its first token, on 0.8.2 0.9). So a prompt that fits is
+    // read in one step (chunk_n), and a prompt's last rows (under 17: chunk_n's tail, or the thinking-off suffix behind its snapshot) are
+    // the next step, whoever's turn it is: 0.7 s.
+    // owed: the seconds of decode steps still to come before the next prompt step.
+    const int turns = std::clamp(knob::i(KN::NC_PF_TURNS), 0, 90), pf_chunk = std::clamp(knob::i(KN::NC_PF_CHUNK), pf_rows, pf_idle);
+    double owed = 0;
+    int share = 0;  // the rows of NC_PF_FLOOR that the oldest long prompt still has to get (take_prefill)
+    enum Turn { kBoth, kDecode, kPrompt, kTail };
+    auto left = [](const Req* r) { return (int)r->prompt.size() - (int)r->fed.size(); };
+    auto reads = [&](Turn t, const Req* r) { return t == kTail ? left(r) < 17 : t != kDecode; };
+    auto whose = [&](const std::vector<srv::Stream*>& streams) {
+      bool dec = false, pre = false, tail = false;
+      for (srv::Stream* x : streams) {
+        const Req* r = static_cast<Req*>(x);
+        if (r->cancelled || r->ended) continue;
+        (r->decoding ? dec : pre) = true;
+        tail |= !r->decoding && reads(kTail, r);
+      }
+      if (!dec) owed = 0;
+      return !turns || !dec || !pre ? kBoth : owed <= 0 ? kPrompt : tail ? kTail : kDecode;
+    };
+    auto took = [&](Turn t, double s) { owed = std::max(t < kPrompt ? owed - s : owed + s * turns / (100 - turns), 0.); };
     // chunk_n(seg, avail): rows to prefill now of a segment of seg rows (to the next snapshot point or the prompt's end)
     // with avail rows of budget. A budget above prefill_rows (NC_PF_IDLE) takes whole multiples of prefill_rows and
     // leaves the segment's last seg % prefill_rows rows for a chunk of their own, as prefill_rows-sized steps would: a
     // tail of under 17 rows runs on the small-row kernels (Mac per-pair experts, Spark row GEMV), so merging it into a
     // large chunk moved bits (Mac Studio served --ref, 19 Dec: a 1,039-token prompt, 512 + 512 + 15 vs 1,039). Rows in
-    // chunks of >= 17 compute the same in any chunk size, so the bits equal 0.8.0's.
+    // chunks of >= 17 compute the same in any chunk size, so the bits equal 0.8.0's; with NC_PF_TURNS a longer tail stays with the rest.
     auto chunk_n = [&](int seg, int avail) {
       int n = std::min(seg, avail);
-      if (seg > pf_rows && n >= pf_rows) n -= n % pf_rows;
+      if (seg > pf_rows && n >= pf_rows && !(turns && n == seg && seg % pf_rows >= 17)) n -= n % pf_rows;
       return n;
     };
     // take_prefill(pre, budget, add): pre = the prefilling requests in arrival order; add(r, pos, n) for each chunk, in
     // step order; returns the budget left.
     auto take_prefill = [&](const std::vector<Req*>& pre, int budget, const std::function<void(Req*, int, int)>& add) {
-      auto left = [](const Req* r) { return (int)r->prompt.size() - (int)r->fed.size(); };
       std::vector<Req*> ord, lg;
       for (Req* r : pre) (pf_short > 0 && left(r) <= pf_short ? ord : lg).push_back(r);
       std::stable_sort(ord.begin(), ord.end(), [&](const Req* a, const Req* b) { return left(a) < left(b); });
-      const int reserve = !ord.empty() && !lg.empty() ? std::min(pf_floor, left(lg[0])) : 0;
+      // With turns the same share of all prompt steps, in whole prefill_rows (a smaller part could leave the prompt a chunk of under 17 rows): 128
+      // of 512 is 512 rows of every step of 2,048, of every second one of 1,024
+      const bool both = !ord.empty() && !lg.empty();
+      if (both) share = turns ? share % pf_rows + pf_floor * (budget / pf_rows) : pf_floor;
+      const int reserve = both ? std::min(turns ? share - share % pf_rows : share, left(lg[0])) : 0;
       const size_t ns = ord.size();
       ord.insert(ord.end(), lg.begin(), lg.end());
       for (size_t i = 0; i < ord.size() && budget > 0; i++) {
@@ -161,7 +192,15 @@ int main(int argc, char** argv) {
         const int P = (int)r->prompt.size();
         const int snap_at = P >= 2 && r->prompt[P - 2] == 34 && r->prompt[P - 1] == 35 ? P - 2 : P;
         const int pos = (int)r->fed.size();
-        const int n = chunk_n(stop_at(r, pos, snap_at, P, avail) - pos, avail);
+        const int seg = stop_at(r, pos, snap_at, P, avail) - pos;
+        int n = chunk_n(seg, avail);
+        if (turns && i && n < std::min(seg, pf_rows)) {
+          // what is left of the step takes a part of this prompt, but no chunk of under 17 rows (nor leaves one) that the prompt read alone has
+          // not: its bits stay its own
+          const int tail = seg % pf_rows, rest = (seg - n) % pf_rows;
+          if (rest && rest < 17) n -= 17 - rest;
+          if (n < 17 || (tail && tail < 17)) continue;
+        }
         budget -= n;
         add(r, pos, n);
       }
@@ -318,14 +357,14 @@ int main(int argc, char** argv) {
       };
       // MTP, several requests: a prefill step for every prompt still prefilling (and the drafter's cache over its rows),
       // else one verify step for every decoding request (k drafts each, from batched drafter passes).
-      auto mtp_round_batch = [&](std::vector<Req*>& rs, const srv::Tok& tok) {
+      auto mtp_round_batch = [&](std::vector<Req*>& rs, const srv::Tok& tok, Turn turn) {
         const int K = mtp_k;
         std::vector<Req*> pre;
-        for (Req* r : rs) if (!r->decoding) pre.push_back(r);
+        for (Req* r : rs) if (!r->decoding && reads(turn, r)) pre.push_back(r);
         if (!pre.empty()) {
           std::vector<nc::Model::Seq> seqs;
           std::vector<Req*> who;
-          take_prefill(pre, pre.size() < rs.size() ? pf_rows : pf_idle, [&](Req* r, int pos, int n) {
+          take_prefill(pre, turn > kDecode ? pf_chunk : pre.size() < rs.size() ? pf_rows : pf_idle, [&](Req* r, int pos, int n) {
             seqs.push_back({r->slot, pos, n, r->prompt.data() + pos, 1, r->embeds.empty() ? nullptr : r->embeds.data(),
                             r->eix.empty() ? nullptr : r->eix.data() + pos});
             who.push_back(r);
@@ -475,10 +514,13 @@ int main(int argc, char** argv) {
             tok.write("{\"id\":" + std::to_string(r->id) + ",\"ka\":" + std::to_string(r->fed.size()) + "}\n");
           }
         }
+        const Turn turn = whose(streams);
+        const double t0 = now();
         if (mtp_k && max_running > 1) {
           std::vector<Req*> rs;
           for (srv::Stream* x : streams) { Req* r = static_cast<Req*>(x); if (!r->cancelled && !r->ended) rs.push_back(r); }
-          mtp_round_batch(rs, tok);
+          mtp_round_batch(rs, tok, turn);
+          took(turn, now() - t0);
           return;
         }
         if (mtp_k) {
@@ -488,8 +530,8 @@ int main(int argc, char** argv) {
           }
           return;
         }
-        // One ragged step: every decoding request's next token (1 row each), then prefill chunks within pf_rows.
-        const double t0 = now();
+        // One ragged step: every decoding request's next token (1 row each), then prefill chunks within pf_rows (under
+        // NC_PF_TURNS one or the other).
         // NC_STEP_LOG=N (same bits): every N rounds, the mean wall time per round split into: outside the round (the
         // server loop, socket I/O, the front end's pace), planning, the step (and its GPU time), and the per-row
         // token handling (logit processing, sampling, detokenising, streaming)
@@ -514,7 +556,7 @@ int main(int argc, char** argv) {
         std::vector<int> one(streams.size());
         for (size_t i = 0; i < streams.size(); i++) {
           Req* r = static_cast<Req*>(streams[i]);
-          if (r->cancelled || r->ended || !r->decoding) continue;
+          if (r->cancelled || r->ended || !r->decoding || turn > kDecode) continue;
           one[i] = r->next;
           seqs.push_back({r->slot, (int)r->fed.size(), 1, &one[i], 1});
           who.push_back(r);
@@ -522,9 +564,9 @@ int main(int argc, char** argv) {
         std::vector<Req*> pre;
         for (srv::Stream* x : streams) {
           Req* r = static_cast<Req*>(x);
-          if (!r->cancelled && !r->ended && !r->decoding) pre.push_back(r);
+          if (!r->cancelled && !r->ended && !r->decoding && reads(turn, r)) pre.push_back(r);
         }
-        take_prefill(pre, who.empty() ? pf_idle : pf_rows, [&](Req* r, int pos, int n) {
+        take_prefill(pre, turn > kDecode ? pf_chunk : who.empty() ? pf_idle : pf_rows, [&](Req* r, int pos, int n) {
           seqs.push_back({r->slot, pos, n, r->prompt.data() + pos, 1, r->embeds.empty() ? nullptr : r->embeds.data(),
                           r->eix.empty() ? nullptr : r->eix.data() + pos});
           who.push_back(r);
@@ -567,6 +609,7 @@ int main(int argc, char** argv) {
             tok(*r, pick[j], row, V);
           }
         }
+        took(turn, now() - t0);
       };
       e.finished = [&](srv::Stream& st) {
         Req* r = &static_cast<Req&>(st);
