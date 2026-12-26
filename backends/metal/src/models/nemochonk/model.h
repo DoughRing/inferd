@@ -239,7 +239,7 @@ struct Model {
   std::vector<id<MTLBuffer>> kc, vc;    // per attention layer: [slot][max_ctx][256] bf16
   // scratch
   id<MTLBuffer> S, xn, sc, fn, P, CV, Qn, Kn, Bt, G, O, go, ao, u0, u1, ffh, rl, idx, wt, lat, eh, ye, lat2, lhs, iota,
-      fin, logits, toks, dummy, rtab, stab, otab, fout, imap, imgb, xplan, zeros, moffs, mperm, minv, mxs;
+      fin, logits, toks, dummy, rtab, stab, otab, fout, imap, imgb, xplan, zeros, moffs, mperm, minv, mxs, mpart, mgrp, margs;
   size_t weight_bytes = 0;
 
   id<MTLBuffer> bufb(size_t n) { return g.alloc(std::max<size_t>(n, 16)); }
@@ -283,6 +283,7 @@ struct Model {
     }
     quant_w8(ts);
     blk_init();
+    moe_init();
     alloc_caches();
     alloc_scratch();
   }
@@ -439,6 +440,10 @@ struct Model {
     dummy = bufb(64);
     zeros = bufb(T * 4);  // NC_W8: the "expert" index of every row (0)
     moffs = bufb((cfg.E + 1) * 4); mperm = bufb(R * 4); minv = bufb(R * 4); mxs = bufb(R * cfg.Lat * 2);
+    if (moe_layout) {
+      mpart = bufb(std::max<size_t>(256, (sort_min > kSumRows ? T : std::min<size_t>(T, kSumRows)) * 8) * cfg.Lat * 4);
+      mgrp = bufb((R / 64 + cfg.E) * 16); margs = bufb(12);
+    }
     imap = bufb(T * 4); imgb = bufb(T * D * 2);
     xplan = bufb(((T + kChunkRows - 1) / kChunkRows) * xplan_ints(kChunkRows * cfg.K) * 4);
     rtab = bufb(T * 16); stab = bufb((size_t)n_slots * 16); otab = bufb(std::max<size_t>(max_out, T) * 4); fout = bufb(std::max<size_t>(max_out, n_slots) * D * 2);
@@ -779,6 +784,7 @@ struct Model {
       xqmv(e, BufRef(lat, (size_t)c.r0 * Lat * 2), y.e1w, y.e1s, BufRef(xplan, c.poff), BufRef(eh, (size_t)c.r0 * K * Fe * 2), c.np, K, Fe, Lat, c.mr);
     }
     relu2(e, eh, R, Fe, true);
+    if (moe_layout) return;  // the second half: experts_e2
     for (auto& c : ch)
       xqmv(e, BufRef(eh, (size_t)c.r0 * K * Fe * 2), y.e2w, y.e2s, BufRef(xplan, c.poff), BufRef(ye, (size_t)c.r0 * K * Lat * 2), c.np, 1, Lat, Fe, c.mr);
     if (Tg * K < R)
@@ -818,13 +824,75 @@ struct Model {
     e.threads(MTLSizeMake(Lat, R, 1), MTLSizeMake(256, 1, 1));
     gather_mm(e, BufRef(mxs), y.e1w, y.e1s, eh, R, Fe, Lat);   // sorted rows
     relu2(e, eh, R, Fe, true);
-    gather_mm(e, BufRef(eh), y.e2w, y.e2s, ye, R, Lat, Fe);    // sorted rows; nc_moe_comb reads them through inv
+    if (!moe_layout) gather_mm(e, BufRef(eh), y.e2w, y.e2s, ye, R, Lat, Fe);  // sorted rows; nc_moe_comb reads them through inv
+  }
+  // ---- NC_MOE_LAYOUT: the routed experts' matrices in the order a step reads them (kernels/model/nc_moe.metal), made at start
+  // in place of the checkpoint's rows. 1: the second matrix by column
+  const int moe_layout = [&] {
+    const int v = knob::i(KN::NC_MOE_LAYOUT);
+    const char* why = !v ? "" : !g.nax ? "this GPU has no neural accelerators"
+                      : cfg.E != 512 || cfg.Fe != 4096 || cfg.Lat != 768 ? "its kernels are made for Nano's experts (512 x 768 x 4,096)"
+                      : !moe_mma_ok() ? "matmul2d lays its operands out over the lanes in another way than MLX's kernels and these expect" : nullptr;
+    if (why && v) fprintf(stderr, "nemochonk: NC_MOE_LAYOUT is off: %s\n", why);
+    return why ? 0 : v;
+  }();
+  bool moe_mma_ok() {
+    id<MTLBuffer> ok = bufb(4);
+    at_start("NC_MOE_LAYOUT", [&](Enc& e) { e.k("nc_moe_mma_ok").buf(0, ok); e.groups(MTLSizeMake(1, 1, 1), MTLSizeMake(32, 1, 1)); });
+    const bool same = *(const int*)ok.contents == 1;
+    g.release(ok);
+    return same;
+  }
+  void moe_init() {
+    if (!moe_layout) return;
+    const size_t E = cfg.E, Fe = cfg.Fe, Lat = cfg.Lat;
+    auto layer = [&](Layer& y) {  // one at a time: 0.8 GiB beside the model while it runs
+      if (y.b.ffn != 'E') return;
+      id<MTLBuffer> w = bufb(E * Fe * Lat / 2), s = bufb(E * Fe / 32 * Lat);
+      at_start("NC_MOE_LAYOUT", [&](Enc& e) {
+        e.k("nc_moe_e2_pack").buf(0, y.e2w).buf(1, w);
+        e.threads(MTLSizeMake(Lat / 8, Fe, E), MTLSizeMake(96, 4, 1));
+        e.k("nc_moe_e2_pack_s").buf(0, y.e2s).buf(1, s);
+        e.threads(MTLSizeMake(Lat, Fe / 32, E), MTLSizeMake(256, 2, 1));
+      });
+      g.release(y.e2w); g.release(y.e2s);
+      y.e2w = w; y.e2s = s;
+    };
+    for (Layer& y : Ls) layer(y);
+    if (has_mtp) layer(mtp);
+    fprintf(stderr, "nemochonk: NC_MOE_LAYOUT=%d: the experts' second matrix by column\n", moe_layout);
+  }
+  static constexpr int kSumRows = 256;
+  // The second half with its matrix by column. Up to kSumRows rows: eh -> lat2, with the weighted sum over a row's experts
+  // (true). More rows are prompts, in expert order: eh -> ye, for nc_moe_comb (false)
+  bool experts_e2(Enc& e, const Layer& y, int T) {
+    if (T <= kSumRows || !sorted_step) {
+      // threadgroups a row: enough work for every core at one row. The same number up to 8 rows: a step that verifies drafts
+      // has the bits of a one-row step (nc_server counts on it)
+      const NcMoe a{T, cfg.K, T <= 8 ? 32 : T <= 16 ? 16 : 8, sorted_step ? 1 : 0, cfg.eps};
+      e.k("nc_moe_e2_rows").buf(0, y.e2w).buf(1, y.e2s).buf(2, eh).buf(3, idx).buf(4, wt).buf(5, minv).buf(6, mpart).args(7, a);
+      e.groups(MTLSizeMake(a.S, T, 1), MTLSizeMake(256, 1, 1));
+      e.k("nc_moe_e2_norm").buf(0, mpart).buf(1, y.lnorm).buf(2, lat2).args(3, a);
+      e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(cfg.Lat, 1, 1));
+      return true;
+    }
+    moe_tiles(e, T);
+    e.k("nc_moe_e2_tile").buf(0, eh).buf(1, y.e2w).buf(2, y.e2s).buf(3, mgrp).buf(4, ye);
+    e.indirect(margs, 0, MTLSizeMake(128, 1, 1));
+    return false;
+  }
+  // each expert's rows in tiles of up to 64: moe_sort's offsets -> mgrp, and the grid of the tile kernel -> margs
+  void moe_tiles(Enc& e, int T) {
+    const struct { int R, wide; } a{T * cfg.K, cfg.Lat / 128};
+    e.k("nc_moe_tiles").buf(0, moffs).buf(1, mgrp).buf(2, margs).args(3, a);
+    e.groups(MTLSizeMake(1, 1, 1), MTLSizeMake(cfg.E, 1, 1));
   }
   // tests (nc_test moecheck): the first MoE layer's routed experts for T random latent rows and random picks, per pair
   // vs sorted; returns the max |diff| of eh (pre-activation) and of ye, both in pair order
   std::pair<float, float> moe_check(int T) {
     const Layer* y = nullptr;
     for (auto& l : Ls) if (l.b.ffn == 'E') { y = &l; break; }
+    if (moe_layout) { fprintf(stderr, "moe_check reads the checkpoint's layout: run it without NC_MOE_LAYOUT\n"); exit(1); }
     const int R = T * cfg.K, Lat = cfg.Lat, Fe = cfg.Fe;
     std::mt19937 rng(1);
     uint16_t* lp = (uint16_t*)lat.contents;
@@ -885,12 +953,14 @@ struct Model {
     else {
       gqmv(e, lat, cfg.Lat, lhs, idx, y.e1w, y.e1s, eh, R, cfg.Fe, cfg.Lat);
       relu2(e, eh, R, cfg.Fe, true);
-      gqmv(e, eh, cfg.Fe, iota, idx, y.e2w, y.e2s, ye, R, cfg.Lat, cfg.Fe);
+      if (!moe_layout) gqmv(e, eh, cfg.Fe, iota, idx, y.e2w, y.e2s, ye, R, cfg.Lat, cfg.Fe);
     }
-    NcComb cb{T, cfg.Lat, cfg.K, cfg.eps};
-    const int srt = sorted_step ? 1 : 0;
-    e.k("nc_moe_comb").buf(0, ye).buf(1, wt).buf(2, y.lnorm).buf(3, lat2).args(4, cb).buf(5, minv).args(6, srt);
-    e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+    if (!moe_layout || !experts_e2(e, y, T)) {
+      NcComb cb{T, cfg.Lat, cfg.K, cfg.eps};
+      const int srt = sorted_step ? 1 : 0;
+      e.k("nc_moe_comb").buf(0, ye).buf(1, wt).buf(2, y.lnorm).buf(3, lat2).args(4, cb).buf(5, minv).args(6, srt);
+      e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
+    }
     lin(e, lat2, y.up, u1, T, cfg.D, cfg.Lat, false, 0, &y.qup);
   }
 

@@ -251,7 +251,7 @@ struct Enc {
       else if (o.op == 'b') [e setBuffer:o.x offset:o.n atIndex:o.i];
       else if (o.op == 'a') [e setBytes:c.args.data() + o.at length:o.n atIndex:o.i];
       else {
-        o.op == 'g' ? groups(o.a, o.b) : threads(o.a, o.b);
+        o.op == 'g' ? groups(o.a, o.b) : o.op == 't' ? threads(o.a, o.b) : indirect(o.x, o.n, o.a);
         if (at == c.ops.size() || c.ops[at].op != '+') break;
       }
     }
@@ -321,6 +321,12 @@ struct Enc {
   void threads(MTLSize grid, MTLSize tg) {
     if (rec) { rec->ops.push_back({'t', 0, 0, 0, nil, grid, tg}); return; }
     dispatches++; [e dispatchThreads:grid threadsPerThreadgroup:tg];
+    if (prof) prof_flush(); else if (conc && autobar) bar();
+  }
+  // the number of threadgroups is in b at off (3 uints), written by a dispatch before
+  void indirect(id<MTLBuffer> b, size_t off, MTLSize tg) {
+    if (rec) { rec->ops.push_back({'i', 0, off, 0, b, tg}); return; }
+    dispatches++; [e dispatchThreadgroupsWithIndirectBuffer:b indirectBufferOffset:off threadsPerThreadgroup:tg];
     if (prof) prof_flush(); else if (conc && autobar) bar();
   }
   void end() { [e endEncoding]; }

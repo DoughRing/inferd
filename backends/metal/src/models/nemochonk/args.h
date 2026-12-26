@@ -22,6 +22,7 @@ struct NcKv { int T, Dh, ctx, ld, koff, voff; };
 struct NcAct { int n, ld, cols; float clamp; };
 struct NcRoute { int T, E, K; float scale; int logit; };  // logit: the router bias is added to the logit (Flash), else to the sigmoid score (Nano)
 struct NcComb { int T, L, K; float eps; };
+struct NcMoe { int T, K, S, sorted; float eps; };  // nc_moe_e2_rows: S threadgroups a row; sorted: its input is in expert order
 // DSA lightning indexer (contexts past topk keys): LayerNorm with bias; per-key scores sum_h w_h relu(q_h . k);
 // per-row top-k key list (ascending key order) for the sparse attention.
 struct NcLn { int T, D, ld; float eps; };
