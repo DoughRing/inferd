@@ -180,7 +180,6 @@ kernel void nc_gdp_scan(device const float* CV [[buffer(0)]], device const float
                         device const float* Kn [[buffer(2)]], device const float* B [[buffer(3)]],
                         device const float* G [[buffer(4)]], device float* state [[buffer(5)]],
                         device float* O [[buffer(6)]], constant NcGdp& a [[buffer(7)]], device const int4* sq [[buffer(8)]],
-                        device float* tape [[buffer(9)]],
                         uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
   const int h = tg.x, i = tid / 4, c = tid % 4, H = a.H, NH = a.NH, dk = 128, dv = 64;
   const int C = H * dk + H * NH * dk + H * NH * dv;
@@ -208,15 +207,99 @@ kernel void nc_gdp_scan(device const float* CV [[buffer(0)]], device const float
     o += simd_shuffle_xor(o, 1);
     o += simd_shuffle_xor(o, 2);
     if (c == 0) O[((size_t)t * H + h) * dv + i] = o;
-    if (a.tape) {  // every row of the step (its global row index)
-      device float* tp = tape + ((((size_t)t * H + h) * dv + i) * dk + c * 32);
-      for (int j = 0; j < 32; j++) tp[j] = S[j];
-    }
   }
   for (int j = 0; j < 32; j++) st[j] = S[j];
 }
 
-// ---- GDP scan, blocked (NC_GDP_BLK, lane pf082m, 21 Dec): nc_gdp_scan for prefill steps without a tape. The inputs
+// ---- verify steps without a copy of the state per row. K/V and indexer keys are addressed by position, so rejected drafts there are
+// simply written over; the GDP layers' states are not. A step with drafts therefore stores the state after its last certain row and
+// keeps, for each draft row, only what the layer computes from: the scan's inputs (k, v, beta, g) and the conv's (90 KB a row and layer,
+// where a copy of the state takes 989 KB), as gdn_step's tapes do (docs/ARCHITECTURE.md, 9). There is no pass of its own for the drafts
+// that stayed: the slot's next step replays them before its first row, with nc_gdp_scan's expressions on the same numbers, so the
+// state is bit for bit the one plain decoding has.
+constant constexpr int kPendK = 3 * 128, kPendV = 3 * 64, kPend = kPendK + kPendV + 3 + 1;  // floats a head keeps of a draft row
+
+// the conv state (the last 3 inputs, oldest first) of slots whose drafts stayed: pc [slot][depth][C] bf16. grid (C, slots);
+// rp = {slot, drafts that stayed}
+kernel void nc_conv_replay(device float* st [[buffer(0)]], device const bfloat* pc [[buffer(1)]], constant NcConv& a [[buffer(2)]],
+                           device const int2* rp [[buffer(3)]], constant int& depth [[buffer(4)]], uint2 id [[thread_position_in_grid]]) {
+  const int c = id.x, n = rp[id.y].y;
+  if (c >= a.C) return;
+  device float* sts = st + (size_t)rp[id.y].x * 3 * a.C + c;
+  device const bfloat* p = pc + (size_t)rp[id.y].x * depth * a.C + c;
+  float v[3];
+  for (int i = 0; i < 3; i++) { const int k = n + i; v[i] = k < 3 ? sts[k * a.C] : float(p[(size_t)(k - 3) * a.C]); }
+  for (int i = 0; i < 3; i++) sts[i * a.C] = v[i];
+}
+// the conv inputs of the step's draft rows (a sequence's rows after its first). grid (C, T)
+kernel void nc_conv_keep(device const bfloat* X [[buffer(0)]], device bfloat* pc [[buffer(1)]], constant NcConv& a [[buffer(2)]],
+                         device const int4* rt [[buffer(3)]], constant int& depth [[buffer(4)]], uint2 id [[thread_position_in_grid]]) {
+  const int c = id.x, t = id.y, j = rt[t].z - 1;
+  if (c >= a.C || j < 0) return;
+  pc[((size_t)rt[t].x * depth + j) * a.C + c] = X[(size_t)t * a.ld + c];
+}
+
+// one row of nc_gdp_scan on a thread's (value row i, quarter c of the key columns)
+template <typename KP, typename VP, typename BP>
+inline void nc_gdp_advance(thread float* S, float g, KP k, VP v, BP beta) {
+  const float decay = precise::exp(g);
+  for (int j = 0; j < 32; j++) S[j] *= decay;
+  for (int u = 0; u < 3; u++) {
+    float kv = 0;
+    for (int j = 0; j < 32; j++) kv = fma(S[j], k[u * 128 + j], kv);
+    kv += simd_shuffle_xor(kv, 1);
+    kv += simd_shuffle_xor(kv, 2);
+    const float delta = (v[u * 64] - kv) * beta[u];
+    for (int j = 0; j < 32; j++) S[j] = fma(delta, k[u * 128 + j], S[j]);
+  }
+}
+// nc_gdp_scan for sequences of drafts and of slots with drafts to replay. sq = {first row, rows (0: only replay), slot, drafts to
+// replay | certain rows << 8}; pend [slot][H][depth][kPend]. grid (H, S), 256 threads
+kernel void nc_gdp_scan_draft(device const float* CV [[buffer(0)]], device const float* Q [[buffer(1)]],
+                              device const float* Kn [[buffer(2)]], device const float* B [[buffer(3)]],
+                              device const float* G [[buffer(4)]], device float* state [[buffer(5)]],
+                              device float* O [[buffer(6)]], constant NcGdp& a [[buffer(7)]], device const int4* sq [[buffer(8)]],
+                              device float* pend [[buffer(9)]], constant int& depth [[buffer(10)]],
+                              uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+  constexpr int NH = 3, dk = 128, dv = 64;
+  const int h = tg.x, i = tid / 4, c = tid % 4, H = a.H, C = H * dk + H * NH * dk + H * NH * dv;
+  const int4 q = sq[tg.y];
+  const int replay = q.w & 255, sure = q.w >> 8;
+  device float* st = state + (((size_t)q.z * H + h) * dv + i) * dk + c * 32;
+  device float* pe = pend + ((size_t)q.z * H + h) * depth * kPend;
+  float S[32];
+  for (int j = 0; j < 32; j++) S[j] = st[j];
+  for (int r = 0; r < replay; r++) {
+    device const float* p = pe + r * kPend;
+    nc_gdp_advance(S, p[kPendK + kPendV + 3], p + c * 32, p + kPendK + i, p + kPendK + kPendV);
+  }
+  if (sure == 0) {
+    for (int j = 0; j < 32; j++) st[j] = S[j];
+    return;
+  }
+  if (replay > 0) threadgroup_barrier(mem_flags::mem_device);  // this step's drafts go where the replayed ones were
+  for (int t = q.x; t < q.x + q.y; t++) {
+    device const float* k = Kn + ((size_t)t * H + h) * NH * dk;
+    device const float* v = CV + (size_t)t * C + H * dk + H * NH * dk + h * NH * dv;
+    device const float* beta = B + ((size_t)t * H + h) * NH;
+    const float g = G[(size_t)t * H + h];
+    nc_gdp_advance(S, g, k + c * 32, v + i, beta);
+    device const float* qq = Q + ((size_t)t * H + h) * dk + c * 32;
+    float o = 0;
+    for (int j = 0; j < 32; j++) o = fma(S[j], qq[j], o);
+    o += simd_shuffle_xor(o, 1);
+    o += simd_shuffle_xor(o, 2);
+    if (c == 0) O[((size_t)t * H + h) * dv + i] = o;
+    const int l = t - q.x - sure;
+    if (l == -1) for (int j = 0; j < 32; j++) st[j] = S[j];
+    if (l < 0) continue;
+    device float* p = pe + l * kPend;
+    for (int j = tid; j < kPend; j += 256)
+      p[j] = j < kPendK ? k[j] : j < kPendK + kPendV ? v[j - kPendK] : j < kPend - 1 ? beta[j - kPendK - kPendV] : g;
+  }
+}
+
+// ---- GDP scan, blocked (NC_GDP_BLK, lane pf082m, 21 Dec): nc_gdp_scan for prefill steps. The inputs
 // of TB tokens (k, q, v of this threadgroup's rows, beta, g) are staged in threadgroup memory before they are used, and
 // the 64 value rows of a head are split over RS threadgroups (each row of the state evolves on its own: S_i is only
 // ever combined with k, q, v_i, beta, g). Every thread runs nc_gdp_scan's arithmetic on its (row, quarter) in the same
@@ -288,33 +371,40 @@ NC_GDPB(1, 8) NC_GDPB(2, 8) NC_GDPB(4, 8) NC_GDPB(8, 8)
 kernel void nc_gdp_step(device const bfloat* P [[buffer(0)]], device float* cst [[buffer(1)]], device const float* cw [[buffer(2)]],
                         device const float* alog [[buffer(3)]], device const float* dtb [[buffer(4)]], device float* state [[buffer(5)]],
                         device const bfloat* on [[buffer(6)]], device bfloat* Y [[buffer(7)]], constant NcGdp& a [[buffer(8)]],
-                        device const int4* sq [[buffer(9)]], device float* tape [[buffer(10)]], device float* tapec [[buffer(11)]],
+                        device const int4* sq [[buffer(9)]], device float* pend [[buffer(10)]], device bfloat* pendc [[buffer(11)]],
+                        constant int& depth [[buffer(12)]],
                         uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                         uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
   constexpr int NH = 3, dk = 128, dv = 64, QK = dk + NH * dk, CH = QK + NH * dv;  // a head's channels: q, k [3], v [3]
   threadgroup float tc[CH], ty[dv], red[2][8];
   const int h = tg.x, H = a.H, i = tid / 4, c = tid % 4, C = H * CH;  // the scan: value row i, quarter c of the key columns
   const auto chan = [&](int j) { return j < dk ? h * dk + j : j < QK ? H * dk + h * NH * dk + j - dk : H * QK + h * NH * dv + j - QK; };
-  const int4 q = sq[tg.y];
+  const int4 q = sq[tg.y];  // {first row, rows, slot, drafts to replay | certain rows << 8}: as nc_gdp_scan_draft's
+  const int replay = q.w & 255, sure = q.w >> 8;
   device float* cs = cst + (size_t)q.z * 3 * C;
+  device float* pe = pend + ((size_t)q.z * H + h) * depth * kPend;
+  device bfloat* pc = pendc + (size_t)q.z * depth * C;
+  // the conv's input m - 3 rows before the step's first: from the state, or from the drafts that stayed
+  const auto before = [&](int m, int ch) { m += replay; return m < 3 ? cs[m * C + ch] : float(pc[(size_t)(m - 3) * C + ch]); };
   device float* st = state + (((size_t)q.z * H + h) * dv + i) * dk + c * 32;
   float S[32];
   for (int j = 0; j < 32; j++) S[j] = st[j];
+  for (int r = 0; r < replay; r++) {
+    device const float* p = pe + r * kPend;
+    nc_gdp_advance(S, p[kPendK + kPendV + 3], p + c * 32, p + kPendK + i, p + kPendK + kPendV);
+  }
+  if (replay > 0) threadgroup_barrier(mem_flags::mem_device);  // this step's drafts go where the replayed ones were
   for (int t = q.x; t < q.x + q.y; t++) {
     device const bfloat* p = P + (size_t)t * a.ld;
-    // nc_conv, nc_conv_tape
+    // nc_conv
     for (int j = tid; j < CH; j += 256) {
       const int ch = chan(j);
       float acc = 0;
       for (int u = 0; u < 4; u++) {
         const int tl = t - q.x - 3 + u;
-        acc = fma(cw[ch * 4 + u], tl >= 0 ? float(P[(size_t)(t - 3 + u) * a.ld + ch]) : cs[(3 + tl) * C + ch], acc);
+        acc = fma(cw[ch * 4 + u], tl >= 0 ? float(P[(size_t)(t - 3 + u) * a.ld + ch]) : before(3 + tl, ch), acc);
       }
       tc[j] = silu(acc);
-      if (a.tape) for (int u = 0; u < 3; u++) {
-        const int m = t - q.x + 1 + u;
-        tapec[((size_t)t * 3 + u) * C + ch] = m < 3 ? cs[m * C + ch] : float(P[(size_t)(q.x + m - 3) * a.ld + ch]);
-      }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     // nc_gdp_prep: threads 0 .. 127 have q and k1, the others k0 and k2
@@ -345,10 +435,10 @@ kernel void nc_gdp_step(device const bfloat* P [[buffer(0)]], device float* cst 
     for (int j = 0; j < 32; j++) o = fma(S[j], tc[c * 32 + j], o);
     o += simd_shuffle_xor(o, 1);
     o += simd_shuffle_xor(o, 2);
-    if (a.tape) {
-      device float* tp = tape + ((((size_t)t * H + h) * dv + i) * dk + c * 32);
-      for (int j = 0; j < 32; j++) tp[j] = S[j];
-    }
+    const int l = t - q.x - sure;
+    if (l == -1) for (int j = 0; j < 32; j++) st[j] = S[j];
+    if (l >= 0) for (int j = tid; j < kPend; j += 256)
+      pe[l * kPend + j] = j < kPendK + kPendV ? tc[dk + j] : j < kPend - 1 ? sigm(float(p[a.boff + h * NH + j - kPendK - kPendV])) : g;
     // nc_gdp_out
     if (c == 0) ty[i] = o * silu(float(p[a.zoff + h * dv + i]));
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -360,12 +450,12 @@ kernel void nc_gdp_step(device const bfloat* P [[buffer(0)]], device float* cst 
     if (tid < dv) Y[((size_t)t * H + h) * dv + tid] = bfloat(float(on[h * dv + tid]) * (ty[tid] * precise::rsqrt((red[0][0] + red[0][1]) / dv + a.eps)));
     threadgroup_barrier(mem_flags::mem_threadgroup);  // the next row writes all of them again
   }
-  for (int j = 0; j < 32; j++) st[j] = S[j];
-  for (int j = tid; j < CH; j += 256) {  // nc_conv_state: a thread owns its channels
+  for (int j = tid; j < CH; j += 256) {  // nc_conv_state, nc_conv_keep: a thread owns its channels
     const int ch = chan(j);
     float n[3];
-    for (int u = 0; u < 3; u++) { const int m = q.y + u; n[u] = m < 3 ? cs[m * C + ch] : float(P[(size_t)(q.x + m - 3) * a.ld + ch]); }
+    for (int u = 0; u < 3; u++) { const int m = sure + u; n[u] = m < 3 ? before(m, ch) : float(P[(size_t)(q.x + m - 3) * a.ld + ch]); }
     for (int u = 0; u < 3; u++) cs[u * C + ch] = n[u];
+    for (int l = 0; l < q.y - sure; l++) pc[(size_t)l * C + ch] = P[(size_t)(q.x + sure + l) * a.ld + ch];
   }
 }
 
@@ -457,7 +547,7 @@ kernel void nc_gdp_scan_sum4(device const float* CV [[buffer(0)]], device const 
 NC_GDPS4(1) NC_GDPS4(2) NC_GDPS4(4)
 
 // ---- GDP scan, chunked (NC_GDP_CHUNK, lane pf082m, 21 Dec): the same recurrence in the WY / chunked form of the gated
-// delta rule (Yang et al., "Gated Delta Networks"), for prefill steps without a tape. A REORDER (different fp32 sums than
+// delta rule (Yang et al., "Gated Delta Networks"), for prefill steps. A REORDER (different fp32 sums than
 // nc_gdp_scan), so it is gated by D16, never assumed same-bits. Sub-tokens r = 3 t + u (the NH = 3 Householder steps of a
 // token); a chunk is TC tokens (C = 3 TC sub-tokens). Within a chunk, with Gr = exp(cumulative g up to r's token) relative
 // to the chunk's start and S0 the state entering the chunk:
@@ -1087,25 +1177,6 @@ kernel void nc_gather_rows(device const bfloat* X [[buffer(0)]], device const in
   Y[(size_t)id.y * D + id.x] = X[(size_t)rows[id.y] * D + id.x];
 }
 
-// ---- speculative verify (single sequence = the step's first): the conv tail after each row i of sequence 0,
-// tape_c [i][3][C], from the old state and the step's rows (run before nc_conv_state updates the state). grid (C, n)
-// every row t of the step: its sequence's conv tail after it, tp [t][3][C] (rt: slot, position, index in sequence)
-kernel void nc_conv_tape(device const bfloat* X [[buffer(0)]], device const float* st [[buffer(1)]],
-                         device float* tp [[buffer(2)]], constant NcConv& a [[buffer(3)]], device const int4* rt [[buffer(4)]],
-                         uint2 id [[thread_position_in_grid]]) {
-  const int c = id.x, t = id.y;
-  if (c >= a.C || t >= a.T) return;
-  const int i = rt[t].z, r0 = t - i;
-  device const float* sts = st + (size_t)rt[t].x * 3 * a.C;
-  for (int j = 0; j < 3; j++) {
-    const int m = i + 1 + j;  // index into old state (3) ++ the sequence's rows
-    tp[((size_t)t * 3 + j) * a.C + c] = m < 3 ? sts[m * a.C + c] : float(X[(size_t)(r0 + m - 3) * a.ld + c]);
-  }
-}
-kernel void nc_copy_f(device const float* X [[buffer(0)]], device float* Y [[buffer(1)]], constant uint& n [[buffer(2)]],
-                      uint i [[thread_position_in_grid]]) {
-  if (i < n) Y[i] = X[i];
-}
 // ---- MTP drafter helpers. RMS norm (weight) of rows -> bf16 Y[t * ldy + d]; source: SRC 0 = bf16 X (stride ldx),
 // 1 = f32 X (stride ldx), 2 = the embedding row of token tok[t] (bf16 table, stride D). grid T x 256
 template <int SRC>

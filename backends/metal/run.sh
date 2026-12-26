@@ -311,14 +311,9 @@ nc_est() {  # N C MTP(0|1) -> estimated GiB in REPLY (the engine's allocation + 
     if (( $3 )); then f=56.05 a=12.930 b=0.0319 c=1.73 s=0.43; else f=54.14 a=11.434 b=0.0311 c=1.94 s=0.39; fi
   fi
   (( rows > 512 )) && f=$(( f + (rows - 512) * (s / 1024 + 4.0 * $2 / 1073741824) ))
-  # drafting for more than 4 requests (NC_DRAFT_SEQS, NC_DRAFT_DEPTH): up to 128 verify rows instead of 8, and a row's tapes are as
-  # large as a request's state (b)
-  local -i d=${NC_DRAFT_SEQS:-4} r=${NC_DRAFT_DEPTH:-0}
-  if (( $3 && d > 4 )); then
-    (( d > $1 )) && d=$1
-    r=$(( d * ((r ? r : 1) + 1) )); (( r > 128 )) && r=128
-    (( r > 8 )) && f=$(( f + b * (r - 8) ))
-  fi
+  # MTP: what a request keeps of each draft it may have in a step is 9% of its state (b) (nc_gdp_scan_draft)
+  local -i r=${NC_DRAFT_DEPTH:-0}
+  (( $3 )) && f=$(( f + 0.09 * b * (r ? r : 1) * $1 ))
   REPLY=$(printf %.1f $(( f + a * $1 * $2 / 1e6 + b * $1 + c * $2 / 1e6 + 5.7 + 0.5 )))
 }
 nc_size() {  # -> RUNNING MAXCTX STEP NC_MTP NC_DR NC_EST NC_BUDGET NC_FIT; agents / context the user set are never changed

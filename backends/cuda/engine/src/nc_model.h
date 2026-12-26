@@ -74,6 +74,7 @@ struct Model {
   Layer mtp;
   bf16 *mtp_lin = nullptr, *mtp_ne = nullptr, *mtp_nh = nullptr, *mtp_nf = nullptr, *mcat = nullptr, *mh = nullptr, *mhin = nullptr;
   float *mres = nullptr, *dlog = nullptr, *h_dlog = nullptr;
+  static constexpr int kVerifyRows = 128;  // the most rows nc_server verifies in a step (more than 4 requests drafting): 31.6 MB of tapes each
   int tape_rows = 0;
   bool tape_on = false;
   std::vector<float*> tapes, tapec;
@@ -170,7 +171,7 @@ struct Model {
 #endif
   const bf16* fin_rows(int r0) const { return fin + (size_t)r0 * cfg.D; }
   const bf16* mtp_hidden(int i) const { return fout + (size_t)i * cfg.D; }  // of the last pass's i-th out
-  void enable_spec(int rows);
+  void enable_spec(int rows, int depth = 0);  // depth: the Mac's (its rollback keeps so many draft rows a slot)
   void set_tape(bool on) { tape_on = on; }
   double commit_rows(int slot, int k);
   double commit_rows(const std::vector<std::pair<int, int>>& back) { double t = 0; for (auto& x : back) t += commit_rows(x.first, x.second); return t; }

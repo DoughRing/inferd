@@ -13,9 +13,7 @@ struct NcEmbed { int T, D; };
 struct NcConv { int T, C, ld; };
 // GDP gates and norms: H heads, dk 128, dv 64, NH Householder steps. Gate logits at column goff of the projection
 // rows (stride ld): beta [H][NH] at boff, decay [H] at doff, output gate [H dv] at zoff.
-// tape: 1 = the scan also writes the state after every row of the step's first sequence to tape [row][H][dv][dk]
-// (speculative verify: the accepted prefix's state is copied back from it)
-struct NcGdp { int T, H, dk, dv, NH, ld, boff, doff, zoff; float scale, eps; int tape; float glo; };  // glo < 0: g clamped to [glo, 0] (Flash: -20)
+struct NcGdp { int T, H, dk, dv, NH, ld, boff, doff, zoff; float scale, eps, glo; };  // glo < 0: g clamped to [glo, 0] (Flash: -20)
 // Dense causal attention, one sequence: q rows [T][H][Dh] (stride ldq), cache [pos][Dh] bf16 (1 KV head)
 struct NcAttn { int T, H, Dh, ctx, ldq; float scale; };
 struct NcAtt { int T, ctx, ldq, chunks, topk; float scale; };  // nc_att_chunk: chunks of 128 keys a row

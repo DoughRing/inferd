@@ -221,10 +221,16 @@ struct Model {
   id<MTLBuffer> fin_buf() const { return fin; }
   id<MTLBuffer> mh_buf() const { return fout; }  // the output hiddens of the last drafter pass's outs, in their order
   id<MTLBuffer> mhin_buf() const { return mhin; }
-  // speculative verify tapes (enable_spec): per GDP layer the state / conv tail after each verify row
-  int tape_rows = 0;
-  bool tape_on = false;
-  std::vector<id<MTLBuffer>> tapes, tapec;
+  // verify steps (enable_spec): per GDP layer and slot the scan's and the conv's inputs of the last step's draft rows
+  // (nc_gdp_scan_draft). npend: how many of them stayed, which the slot's next step replays; row0: its first row there
+  static constexpr int kPend = 580;  // nemochonk.metal's: floats a head keeps of a draft row
+  static constexpr int kVerifyRows = 256;  // the most rows nc_server verifies in a step (more than 4 requests drafting)
+  int spec_rows = 0, spec_depth = 0;
+  bool drafts_on = false;
+  std::vector<id<MTLBuffer>> pend, pendc;
+  std::vector<int> npend, row0;
+  id<MTLBuffer> dtab, ctab, ptab;  // the step's tables: nc_gdp_scan_draft's, nc_conv_state's and nc_conv_replay's sequences
+  int n_dtab = 0, n_ptab = 0;      // 0: a step without drafts, and with nothing to replay
   // `fast` cache options (each KL-gated separately): NC_KV8=1 int8 K / V + an f32 scale per (slot, position);
   // NC_IXQ=1 bf16 / 2 int8 (+ scale) DSA indexer keys (default 0: f32)
   const bool kv8 = knob::on(KN::NC_KV8);
@@ -404,7 +410,7 @@ struct Model {
     }
   }
   size_t gdp_slot_bytes() const { return (size_t)3 * cfg.convC() * 4 + (size_t)cfg.gH * cfg.dv * cfg.dk * 4; }
-  // NC_GDP_CHUNK (lane pf082m): TC * 10 + RS, the chunked (WY) GDP scan for prefill steps without a tape: TC tokens a
+  // NC_GDP_CHUNK (lane pf082m): TC * 10 + RS, the chunked (WY) GDP scan for prefill steps: TC tokens a
   // chunk (4 / 8), the 64 value rows over RS threadgroups in phase 2 (1 / 2 / 4); 0 = off. A reorder: D16-gated.
   const int gdp_chunk = [] {
     const int v = knob::i(KN::NC_GDP_CHUNK), tc = v / 10, rs = v % 10;
@@ -640,11 +646,12 @@ struct Model {
     const int C = cfg.convC(), N = y.np, H = cfg.gH, Sh = gdp_step ? short_seqs : 0;
     lin(e, xn, y.Wp, P, T, N, cfg.D, false, 0, &y.qWp);
     const NcGdp a{T, H, cfg.dk, cfg.dv, cfg.NH, N, C + H * cfg.dv, C + H * cfg.dv + H * cfg.NH, C, 1.f / std::sqrt((float)cfg.dk), cfg.eps,
-                  tape_on ? 1 : 0, cfg.glo};
+                  cfg.glo};
     if (S > Sh) gdp_staged(e, y, a, S - Sh, BufRef(stab, (size_t)Sh * 16));
     if (Sh) {  // after them: some of the staged kernels run over all rows of the step
       e.k("nc_gdp_step").buf(0, P).buf(1, cst[y.gidx]).buf(2, y.convw).buf(3, y.alog).buf(4, y.dtb).buf(5, sst[y.gidx]).buf(6, y.onorm)
-          .buf(7, go).args(8, a).buf(9, stab).buf(10, tape_on ? tapes[y.gidx] : dummy).buf(11, tape_on ? tapec[y.gidx] : dummy);
+          .buf(7, go).args(8, a).buf(9, stab).buf(10, spec_depth ? pend[y.gidx] : dummy).buf(11, spec_depth ? pendc[y.gidx] : dummy)
+          .args(12, spec_depth);
       e.groups(MTLSizeMake(H, Sh, 1), MTLSizeMake(256, 1, 1));
     }
     lin(e, go, y.Wo, u0, T, cfg.D, H * cfg.dv, false, 0, &y.qWo);
@@ -653,21 +660,31 @@ struct Model {
   void gdp_staged(Enc& e, const Layer& y, const NcGdp& a, int S, BufRef stab) {
     const int T = a.T, C = cfg.convC(), N = y.np, H = cfg.gH;
     NcConv cv{T, C, N};
+    if (n_ptab) {
+      e.k("nc_conv_replay").buf(0, cst[y.gidx]).buf(1, pendc[y.gidx]).args(2, cv).buf(3, ptab).args(4, spec_depth);
+      e.threads(MTLSizeMake(C, n_ptab, 1), MTLSizeMake(256, 1, 1));
+    }
     e.k("nc_conv").buf(0, P).buf(1, cst[y.gidx]).buf(2, y.convw).buf(3, CV).args(4, cv).buf(5, rtab);
     e.threads(MTLSizeMake(C, T, 1), MTLSizeMake(256, 1, 1));
-    if (tape_on) {
-      e.k("nc_conv_tape").buf(0, P).buf(1, cst[y.gidx]).buf(2, tapec[y.gidx]).args(3, cv).buf(4, rtab);
+    if (drafts_on) {
+      e.k("nc_conv_keep").buf(0, P).buf(1, pendc[y.gidx]).args(2, cv).buf(3, rtab).args(4, spec_depth);
       e.threads(MTLSizeMake(C, T, 1), MTLSizeMake(256, 1, 1));
     }
-    e.k("nc_conv_state").buf(0, P).buf(1, cst[y.gidx]).args(2, cv).buf(3, stab);
+    e.k("nc_conv_state").buf(0, P).buf(1, cst[y.gidx]).args(2, cv).buf(3, drafts_on ? BufRef(ctab) : stab);
     e.threads(MTLSizeMake(C, S, 1), MTLSizeMake(256, 1, 1));
     e.k("nc_gdp_prep").buf(0, CV).buf(1, P).buf(2, y.alog).buf(3, y.dtb).buf(4, Qn).buf(5, Kn).buf(6, Bt).buf(7, G).args(8, a);
     e.groups(MTLSizeMake(T, H, 1), MTLSizeMake(128, 1, 1));
-    if (gdp_sum4 && !tape_on && T >= 32 && cfg.NH == 3 && cfg.dk == 128 && cfg.dv == 64) {  // NC_GDP_SUM4: a reorder
+    if (n_dtab) {  // with drafts, or with some to replay first (same bits as nc_gdp_scan)
+      e.k("nc_gdp_scan_draft").buf(0, CV).buf(1, Qn).buf(2, Kn).buf(3, Bt).buf(4, G).buf(5, sst[y.gidx]).buf(6, O).args(7, a).buf(8, dtab)
+          .buf(9, pend[y.gidx]).args(10, spec_depth);
+      e.groups(MTLSizeMake(H, n_dtab, 1), MTLSizeMake(256, 1, 1));
+    }
+    if (drafts_on) {  // done
+    } else if (gdp_sum4 && T >= 32 && cfg.NH == 3 && cfg.dk == 128 && cfg.dv == 64) {  // NC_GDP_SUM4: a reorder
       e.k(gdp_sum4 == 1 ? "nc_gdp_scan_sum4_1" : gdp_sum4 == 2 ? "nc_gdp_scan_sum4_2" : "nc_gdp_scan_sum4_4")
           .buf(0, CV).buf(1, Qn).buf(2, Kn).buf(3, Bt).buf(4, G).buf(5, sst[y.gidx]).buf(6, O).args(7, a).buf(8, stab);
       e.groups(MTLSizeMake(H, S, gdp_sum4), MTLSizeMake(256 / gdp_sum4, 1, 1));
-    } else if (gdp_chunk && !tape_on && T >= 32 && cfg.NH == 3 && cfg.dk == 128 && cfg.dv == 64) {  // NC_GDP_CHUNK: a reorder
+    } else if (gdp_chunk && T >= 32 && cfg.NH == 3 && cfg.dk == 128 && cfg.dv == 64) {  // NC_GDP_CHUNK: a reorder
       const int tc = gdp_chunk / 10, rs = gdp_chunk % 10;
       char nm[48];
       snprintf(nm, sizeof nm, "nc_gdpc_prep_%d", tc);
@@ -678,14 +695,14 @@ struct Model {
       e.k(nm).buf(0, gcU).buf(1, gcW).buf(2, gcKd).buf(3, gcP).buf(4, gcGe).buf(5, Qn).buf(6, sst[y.gidx]).buf(7, O).args(8, a)
           .buf(9, stab);
       e.groups(MTLSizeMake(H, S, rs), MTLSizeMake(64 / rs * 4, 1, 1));
-    } else if (gdp_blk && !tape_on && T >= 32 && cfg.NH == 3 && cfg.dk == 128 && cfg.dv == 64) {  // NC_GDP_BLK: same bits
+    } else if (gdp_blk && T >= 32 && cfg.NH == 3 && cfg.dk == 128 && cfg.dv == 64) {  // NC_GDP_BLK: same bits
       const int rs = gdp_blk / 100, tb = gdp_blk % 100;
       char nm[48];
       snprintf(nm, sizeof nm, "nc_gdp_scan_blk_%d_%d", rs, tb);
       e.k(nm).buf(0, CV).buf(1, Qn).buf(2, Kn).buf(3, Bt).buf(4, G).buf(5, sst[y.gidx]).buf(6, O).args(7, a).buf(8, stab);
       e.groups(MTLSizeMake(H, S, rs), MTLSizeMake(64 / rs * 4, 1, 1));
     } else {
-      e.k("nc_gdp_scan").buf(0, CV).buf(1, Qn).buf(2, Kn).buf(3, Bt).buf(4, G).buf(5, sst[y.gidx]).buf(6, O).args(7, a).buf(8, stab).buf(9, tape_on ? tapes[y.gidx] : dummy);
+      e.k("nc_gdp_scan").buf(0, CV).buf(1, Qn).buf(2, Kn).buf(3, Bt).buf(4, G).buf(5, sst[y.gidx]).buf(6, O).args(7, a).buf(8, stab);
       e.groups(MTLSizeMake(H, S, 1), MTLSizeMake(256, 1, 1));
     }
     e.k("nc_gdp_out").buf(0, O).buf(1, P).buf(2, y.onorm).buf(3, go).args(4, a);
@@ -1095,19 +1112,29 @@ struct Model {
   }
   double step(const std::vector<Seq>& seqs) {
     int T = 0, n_out = 0, maxn = 0;
-    if (tape_on) {
-      int rows = 0;
-      for (auto& q : seqs) rows += q.n;
-      if (rows > tape_rows) { fprintf(stderr, "nemochonk: verify step of %d rows > tape rows %d\n", rows, tape_rows); exit(1); }
-    }
-    std::vector<int> rt, st, orow;
+    std::vector<int> rt, st, orow, dt, ct, pt;
+    short_seqs = (int)(std::find_if(seqs.begin(), seqs.end(), [](const Seq& q) { return q.n > kStepRows; }) - seqs.begin());
     for (size_t si = 0; si < seqs.size(); si++) {
       const Seq& q = seqs[si];
       if (q.slot >= n_slots || q.pos0 + q.n > max_ctx || q.out > q.n || q.n < 1) {
         fprintf(stderr, "nemochonk: bad step sequence (slot %d, pos0 %d, n %d)\n", q.slot, q.pos0, q.n);
         exit(1);
       }
-      st.insert(st.end(), {T, q.n, q.slot, 0});
+      st.insert(st.end(), {T, q.n, q.slot, q.n << 8});  // the last: nc_gdp_step's (rows that stay for certain, drafts to replay)
+      if (spec_depth) {
+        int& np = npend[q.slot];
+        const int nd = drafts_on ? q.n - 1 : 0;
+        if (nd > spec_depth) { fprintf(stderr, "nemochonk: %d drafts in slot %d, at most %d\n", nd, q.slot, spec_depth); exit(1); }
+        st.back() = np | (q.n - nd) << 8;
+        if (!gdp_step || (int)si >= short_seqs) {  // on the staged kernels
+          if (np) pt.insert(pt.end(), {q.slot, np});
+          if (drafts_on) dt.insert(dt.end(), {T, q.n, q.slot, np | (q.n - nd) << 8});
+          else if (np) dt.insert(dt.end(), {0, 0, q.slot, np});  // the other scans go on from there
+          ct.insert(ct.end(), {T, q.n - nd, q.slot, 0});
+        }
+        np = nd;
+        row0[q.slot] = T;
+      }
       for (int i = 0; i < q.n; i++) rt.insert(rt.end(), {q.slot, q.pos0 + i, i, (int)si});
       for (int i = q.n - q.out; i < q.n; i++) orow.push_back(T + i);
       memcpy((int*)toks.contents + T, q.tok, q.n * 4);
@@ -1120,7 +1147,6 @@ struct Model {
       maxn = std::max(maxn, q.pos0 + q.n);
     }
     n_out = (int)orow.size();
-    short_seqs = (int)(std::find_if(seqs.begin(), seqs.end(), [](const Seq& q) { return q.n > kStepRows; }) - seqs.begin());
     ix_split(seqs);
     const int S = (int)seqs.size();
     moe_tg = 0;
@@ -1134,6 +1160,10 @@ struct Model {
     }
     memcpy(rtab.contents, rt.data(), rt.size() * 4);
     memcpy(stab.contents, st.data(), st.size() * 4);
+    n_dtab = (int)dt.size() / 4; n_ptab = (int)pt.size() / 2;
+    if (n_dtab) memcpy(dtab.contents, dt.data(), dt.size() * 4);
+    if (n_ptab) memcpy(ptab.contents, pt.data(), pt.size() * 4);
+    if (drafts_on) memcpy(ctab.contents, ct.data(), ct.size() * 4);
     memcpy(otab.contents, orow.data(), orow.size() * 4);
     double t = 0;
     @autoreleasepool {
@@ -1207,6 +1237,7 @@ struct Model {
 
   // slot state: zero (a new sequence) / copy (prefix snapshots)
   void zero_slot(int s) {
+    if (spec_depth) npend[s] = 0;
     const size_t C = cfg.convC(), ssz = (size_t)cfg.gH * cfg.dv * cfg.dk * 4;
     for (int i = 0; i < nG; i++) {
       memset((char*)cst[i].contents + (size_t)s * 3 * C * 4, 0, 3 * C * 4);
@@ -1481,41 +1512,28 @@ struct Model {
   BufRef fin_rows(int r0) const { return BufRef(fin, (size_t)r0 * cfg.D * 2); }
   BufRef mtp_hidden(int i) const { return BufRef(fout, (size_t)i * cfg.D * 2); }  // of the last pass's i-th out
 
-  // ---- speculative verify: tapes for up to `rows` verify rows; set_tape(true) makes the next steps write them (the
-  // step's first sequence); commit_rows(slot, k) sets the slot's GDP state to the state after verify row k
-  void enable_spec(int rows) {
-    tape_rows = rows;
-    const size_t C = cfg.convC(), ss = (size_t)cfg.gH * cfg.dv * cfg.dk * 4;
-    for (int i = 0; i < nG; i++) { tapes.push_back(bufb(rows * ss)); tapec.push_back(bufb((size_t)rows * 3 * C * 4)); }
-  }
-  void set_tape(bool on) { tape_on = on; }
-  int tape_capacity() const { return tape_rows; }
-  double commit_rows(int slot, int k) { return commit_rows({{slot, k}}); }
-  double commit_rows(const std::vector<std::pair<int, int>>& back) {  // {slot, k} each, in one submission
-    const size_t C = cfg.convC(), ss = (size_t)cfg.gH * cfg.dv * cfg.dk;
-    double t = 0;
-    @autoreleasepool {
-      id<MTLCommandBuffer> cb = [g.queue commandBuffer];
-      Enc e(g, cb);
-      const uint n1 = (uint)ss, n2 = (uint)(3 * C);
-      for (const auto& [slot, k] : back) for (int i = 0; i < nG; i++) {
-        e.k("nc_copy_f").buf(0, BufRef(tapes[i], (size_t)k * ss * 4)).buf(1, BufRef(sst[i], (size_t)slot * ss * 4)).args(2, n1);
-        e.threads(MTLSizeMake(n1, 1, 1), MTLSizeMake(256, 1, 1));
-        e.k("nc_copy_f").buf(0, BufRef(tapec[i], (size_t)k * 3 * C * 4)).buf(1, BufRef(cst[i], (size_t)slot * 3 * C * 4)).args(2, n2);
-        e.threads(MTLSizeMake(n2, 1, 1), MTLSizeMake(256, 1, 1));
-      }
-      e.end();
-      [cb commit];
-      [cb waitUntilCompleted];
-      t = cb.GPUEndTime - cb.GPUStartTime;
+  // ---- verify steps: of up to `rows` rows, up to `depth` drafts a slot. set_tape(true): in the next steps a sequence's rows after
+  // its first are drafts; they all stay unless commit_rows says of a slot that its rows end at the step's row k. Nothing runs
+  // on the GPU then: the slot's next step replays what stayed
+  void enable_spec(int rows, int depth) {
+    spec_rows = rows; spec_depth = depth;
+    for (int i = 0; i < nG; i++) {
+      pend.push_back(bufb((size_t)n_slots * cfg.gH * depth * kPend * 4));
+      pendc.push_back(bufb((size_t)n_slots * depth * cfg.convC() * 2));
     }
-    return t;
+    dtab = bufb((size_t)n_slots * 16); ctab = bufb((size_t)n_slots * 16); ptab = bufb((size_t)n_slots * 8);
+    npend.assign(n_slots, 0); row0.assign(n_slots, 0);
   }
+  void set_tape(bool on) { drafts_on = on; }
+  int tape_capacity() const { return spec_rows; }
+  double commit_rows(int slot, int k) { npend[slot] = k - row0[slot]; return 0; }
+  double commit_rows(const std::vector<std::pair<int, int>>& back) { for (const auto& x : back) commit_rows(x.first, x.second); return 0; }
 
   // a slot's recurrent state (GDP conv + delta states) to / from host memory: the prefix snapshot at a prompt's end
   // (K/V and indexer keys are position-indexed, so the rows before the snapshot stay valid)
   size_t state_bytes() const { return (size_t)nG * gdp_slot_bytes(); }
   void save_state(int s, std::vector<char>& out) const {
+    if (spec_depth && npend[s]) { fprintf(stderr, "nemochonk: slot %d saved with drafts to replay\n", s); exit(1); }  // prompts end without
     const size_t C = cfg.convC(), cb = 3 * C * 4, sb = (size_t)cfg.gH * cfg.dv * cfg.dk * 4;
     out.resize(state_bytes());
     char* o = out.data();
@@ -1525,6 +1543,7 @@ struct Model {
     }
   }
   void load_state(int s, const std::vector<char>& in) {
+    if (spec_depth) npend[s] = 0;
     const size_t C = cfg.convC(), cb = 3 * C * 4, sb = (size_t)cfg.gH * cfg.dv * cfg.dk * 4;
     const char* o = in.data();
     for (int i = 0; i < nG; i++) {
@@ -1533,6 +1552,8 @@ struct Model {
     }
   }
   void copy_slot(int src, int dst, int n_pos) {  // GDP states and the first n_pos K/V rows
+    if (spec_depth && npend[src]) { fprintf(stderr, "nemochonk: slot %d copied with drafts to replay\n", src); exit(1); }
+    if (spec_depth) npend[dst] = 0;
     const size_t C = cfg.convC(), ssz = (size_t)cfg.gH * cfg.dv * cfg.dk * 4, kv = (size_t)max_ctx * cfg.Dh * 2;
     for (int i = 0; i < nG; i++) {
       memcpy((char*)cst[i].contents + (size_t)dst * 3 * C * 4, (char*)cst[i].contents + (size_t)src * 3 * C * 4, 3 * C * 4);

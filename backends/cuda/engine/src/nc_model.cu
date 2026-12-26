@@ -2125,7 +2125,7 @@ void Model::hold_hidden(const std::vector<int>& rows, int at) {
   CK(cudaStreamSynchronize(st));
 }
 
-void Model::enable_spec(int rows) {
+void Model::enable_spec(int rows, int) {
   tape_rows = rows;
   const size_t C = cfg.convC(), ss = (size_t)cfg.gH * cfg.dv * cfg.dk;
   for (int i = 0; i < nG; i++) { tapes.push_back(dalloc<float>(rows * ss)); tapec.push_back(dalloc<float>((size_t)rows * 3 * C)); }

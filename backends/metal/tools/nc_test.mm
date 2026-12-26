@@ -142,7 +142,7 @@ int main(int argc, char** argv) {
     int maxlen = 0;
     for (auto& q : seqs) maxlen = std::max<int>(maxlen, q.size());
     nc::Model m(g, dir, params, chunk, 1, maxlen + N + 16, 8, true);
-    m.enable_spec(4);
+    m.enable_spec(8, 7);
     fprintf(stderr, "loaded %.1f GiB in %.1f s; GPU allocated %.1f GiB\n", m.weight_bytes / 1073741824.0, now() - t0,
             g.dev.currentAllocatedSize / 1073741824.0);
     const int V = m.cfg.V;

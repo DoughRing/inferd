@@ -73,6 +73,10 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 - **NemoChonk on the Mac: the GPU no longer waits while the CPU encodes a step.** It gets the step in three parts, the first block at once,
   and the command buffers of the later parts don't retain what they bind. The same bits; a step takes 0.3 to 1 ms less, 3% with one to four
   agents (Mac Studio M5 Ultra, 64 GPU cores). `NC_EARLY_COMMIT=0` opts out.
+- **NemoChonk (Mac): taking rejected drafts back costs no GPU pass of its own**: verify steps keep what the recurrent layers compute a draft row
+  from (2.9 MB) instead of a copy of their state after it (31.6 MB), and a request's next step replays the drafts that stayed. Same bits. Mac
+  Studio M5 Ultra, 64 GPU cores: a verify round of 4 / 16 / 64 requests with one draft each 31.6 -> 30.6, 66.5 -> 63.0, 136.7 -> 122.6 ms;
+  with `NC_DRAFT_SEQS=64 NC_DRAFT_DEPTH=7 NC_DRAFT_HEAD=1`, 8 / 32 / 64 agents: 273 -> 278, 638 -> 676, 824 -> 906 tok/s.
 
 ### Fixed
 - **NemoChonk with the MTP head: fewer good drafts after a request that ended with its first token** (Mac and DGX Spark): the drafter then

@@ -69,7 +69,7 @@ int main(int argc, char** argv) {
   const int pf_req = knob::i(KN::NC_PF_IDLE);
   const int pf_idle = std::max(pf_rows, pf_req >= 0 ? pf_req : (unsigned long long)sysconf(_SC_PHYS_PAGES) * (unsigned long long)sysconf(_SC_PAGE_SIZE) >= 192ull << 30 ? 8192 : 2048);
   // MTP drafting (lane nemochonk, 17 Dec): depth 1..3 with the checkpoint's MTP head: every decoding request drafts, one verify step
-  // for all of them (GDP state rollback from the verify tapes); prefill steps run on their own.
+  // for all of them (rejected drafts are taken out of the GDP state: Model::commit_rows); prefill steps run on their own.
   const int mtp_k = argc > 6 ? atoi(argv[6]) : 0;
   if (mtp_k < 0 || mtp_k > 3) { fprintf(stderr, "nc_server: MTP depth 1..3\n"); return 1; }
   {
@@ -83,12 +83,12 @@ int main(int argc, char** argv) {
     const int nslot = max_running;
     // drafting runs while at most NC_DRAFT_SEQS requests decode. Up to 4 (the default) verify steps have at most 8 rows: those stay
     // on the row kernels, so every verify row computes what a one-row decode does and drafted replies equal plain ones. NC_DRAFT_DEPTH=N:
-    // up to N drafts each, as many as they are worth (nc::DraftPolicy); 0: mtp_depth each. The tapes take 31.6 MB a row
+    // up to N drafts each, as many as they are worth (nc::DraftPolicy); 0: mtp_depth each. What a request keeps of a draft takes 2.9 MB
     const int draft_req = std::max(knob::i(KN::NC_DRAFT_SEQS), 1), draft_seqs = std::min(max_running, draft_req);
     const int draft_depth = std::clamp(knob::i(KN::NC_DRAFT_DEPTH), 0, nc::DraftPolicy::kMax), draft_most = draft_depth ? draft_depth : mtp_k;
-    const int draft_rows = std::min(draft_seqs * (draft_most + 1), draft_req > 4 ? 128 : 8);
+    const int draft_rows = std::min(draft_seqs * (draft_most + 1), draft_req > 4 ? nc::Model::kVerifyRows : 8);
     nc::Model m(argv[1], params, pf_idle + std::max(max_running, draft_rows), nslot, cap, std::max(max_running, draft_rows), mtp_k > 0);
-    if (mtp_k) { m.enable_spec(draft_rows); fprintf(stderr, "nc_server: MTP drafter on, %s%d drafts each for up to %d decoding requests (greedy and sampled)\n", draft_depth ? "up to " : "", draft_most, draft_seqs); }
+    if (mtp_k) { m.enable_spec(draft_rows, draft_most); fprintf(stderr, "nc_server: MTP drafter on, %s%d drafts each for up to %d decoding requests (greedy and sampled)\n", draft_depth ? "up to " : "", draft_most, draft_seqs); }
     fprintf(stderr, "nc_server: loaded %.1f GiB in %.0f s; %d slots x %d tokens, %d prefill rows a step (%d with nothing decoding); %.1f GiB device memory in use (of %.1f; unified)%s\n",
             m.weight_bytes / 1073741824.0, now() - t0, nslot, cap, pf_rows, pf_idle, gpu_used_gib(), gpu_total_gib(), m.dsa ? "; DSA indexer on" : "");
     std::vector<Slot> slots(nslot);
