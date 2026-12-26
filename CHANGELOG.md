@@ -17,6 +17,8 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 - **NemoChonk with the MTP head: the drafter computes a row only as far as it is used** (Mac): rows that give no draft, all of a prompt's but
   its last, leave their keys and values and skip the drafter's attention, experts and feed-forward. Same replies. Mac Studio M5 Ultra,
   64 GPU cores, head on: prompts of 8,000 / 32,000 tokens 3,465 / 3,059 -> 3,564 / 3,193 tok/s.
+- **NemoChonk on the Mac: a layer's write into the residual streams and the next layer's read load a whole row at once**, not one part
+  after the other. The same bits; one agent 54.2 -> 57.6 tok/s. `NC_FUSE_AHEAD=0` opts out.
 
 ### Fixed
 - **NemoChonk with the MTP head: fewer good drafts after a request that ended with its first token** (Mac and DGX Spark): the drafter then
