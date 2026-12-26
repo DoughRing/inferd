@@ -239,7 +239,7 @@ struct Model {
   std::vector<id<MTLBuffer>> kc, vc;    // per attention layer: [slot][max_ctx][256] bf16
   // scratch
   id<MTLBuffer> S, xn, sc, fn, P, CV, Qn, Kn, Bt, G, O, go, ao, u0, u1, ffh, rl, idx, wt, lat, eh, ye, lat2, lhs, iota,
-      fin, logits, toks, dummy, rtab, stab, otab, fout, imap, imgb, xplan, zeros, moffs, mperm, minv, mxs, mpart, mgrp, margs;
+      fin, logits, toks, dummy, rtab, stab, otab, fout, imap, imgb, xplan, zeros, moffs, mperm, minv, mxs, mpart, mgrp, margs, apart;
   size_t weight_bytes = 0;
 
   id<MTLBuffer> bufb(size_t n) { return g.alloc(std::max<size_t>(n, 16)); }
@@ -444,6 +444,7 @@ struct Model {
       mpart = bufb(std::max<size_t>(256, (sort_min > kSumRows ? T : std::min<size_t>(T, kSumRows)) * 8) * cfg.Lat * 4);
       mgrp = bufb((std::max<size_t>(R / 64, kFewTiles) + cfg.E) * 16); margs = bufb(24);
     }
+    if (att_chunk) apart = bufb(std::min<size_t>(T, kAttRows) * 16 * (cfg.H * cfg.Dh + 2 * cfg.H) * 4);
     imap = bufb(T * 4); imgb = bufb(T * D * 2);
     xplan = bufb(((T + kChunkRows - 1) / kChunkRows) * xplan_ints(kChunkRows * cfg.K) * 4);
     rtab = bufb(T * 16); stab = bufb((size_t)n_slots * 16); otab = bufb(std::max<size_t>(max_out, T) * 4); fout = bufb(std::max<size_t>(max_out, n_slots) * D * 2);
@@ -673,6 +674,29 @@ struct Model {
     e.k("nc_gdp_out").buf(0, O).buf(1, P).buf(2, y.onorm).buf(3, go).args(4, a);
     e.groups(MTLSizeMake(T, H, 1), MTLSizeMake(cfg.dv, 1, 1));
   }
+  // NC_ATT_CHUNK: a row's keys in chunks of 128 side by side (kernels/model/nc_att.metal), kAttRows rows a dispatch
+  const bool att_chunk = [&] {
+    if (!knob::on(KN::NC_ATT_CHUNK)) return false;
+    if (g.nax && cfg.H == 16 && cfg.Dh == 256 && cfg.topk <= 2048) return true;
+    fprintf(stderr, "nemochonk: NC_ATT_CHUNK is off: %s\n", g.nax ? "its kernels are made for Nano's attention (16 heads x 256, 2,048 keys)" : "this GPU has no neural accelerators");
+    return false;
+  }();
+  static constexpr int kAttRows = 256;
+  // P -> ao; keys: the most a row has, sel: they are the indexer's picks
+  void attn_chunks(Enc& e, const Layer& y, int T, int keys, bool sel) {
+    const int C = (keys + 127) / 128;
+    static const char* const nm[2][2] = {{"nc_att_chunk", "nc_att_chunk_q8"}, {"nc_att_chunk_sel", "nc_att_chunk_sel_q8"}};
+    for (int r0 = 0; r0 < T; r0 += kAttRows) {
+      const int n = std::min(kAttRows, T - r0);
+      const NcAtt a{n, max_ctx, y.np, C, cfg.topk, 1.f / std::sqrt((float)cfg.Dh)};
+      e.k(nm[sel][kv8]).buf(0, BufRef(P, (size_t)r0 * y.np * 2)).buf(1, kc[y.aidx]).buf(2, vc[y.aidx]).buf(3, apart).args(4, a)
+          .buf(5, sel ? BufRef(ixidx, (size_t)r0 * cfg.topk * 4) : BufRef(dummy)).buf(6, sel ? BufRef(ixcnt, (size_t)r0 * 4) : BufRef(dummy))
+          .buf(7, BufRef(rtab, (size_t)r0 * 16)).buf(8, ksc[y.aidx]).buf(9, vsc[y.aidx]);
+      e.groups(MTLSizeMake(C, n, 1), MTLSizeMake(128, 1, 1));
+      e.k("nc_att_join").buf(0, apart).buf(1, BufRef(ao, (size_t)r0 * cfg.H * cfg.Dh * 2)).args(2, a);
+      e.groups(MTLSizeMake(4, n, 1), MTLSizeMake(256, 1, 1));
+    }
+  }
   // maxn: the most keys a row of the step has (its position + 1). Only the first Tq rows attend, the others leave their keys
   void attn(Enc& e, const Layer& y, int T, int maxn, int Tq = INT_MAX) {
     const int N = y.np, Dh = cfg.Dh;
@@ -716,6 +740,11 @@ struct Model {
         NcSel sl{T, cfg.topk, max_ctx};
         e.k(ix_radix ? "nc_ix_topk_radix" : "nc_ix_topk").buf(0, ixsc).buf(1, ixidx).buf(2, ixcnt).args(3, sl).buf(4, rtab);
         e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(1024, 1, 1));
+        if (att_chunk) {
+          attn_chunks(e, y, T, cfg.topk, true);
+          lin(e, ao, y.Wo, u0, T, cfg.D, cfg.H * Dh, false, 0, &y.qWo);
+          return;
+        }
         const int tk = cfg.topk;
         // NC_SEL_HG (pf082m, same bits): HG heads a threadgroup, each selected K / V row loaded once for all of them
         static const int sel_hg = knob::i(KN::NC_SEL_HG);
@@ -731,8 +760,11 @@ struct Model {
       }
     }
     T = std::min(T, Tq);
-    e.k(kv8 ? "nc_attn_q8" : "nc_attn").buf(0, P).buf(1, k).buf(2, v).buf(3, ao).args(4, a).buf(5, rtab).buf(6, ks).buf(7, vs);
-    e.groups(MTLSizeMake(T, cfg.H, 1), MTLSizeMake(256, 1, 1));
+    if (att_chunk && maxn <= 2048) attn_chunks(e, y, T, maxn, false);
+    else {
+      e.k(kv8 ? "nc_attn_q8" : "nc_attn").buf(0, P).buf(1, k).buf(2, v).buf(3, ao).args(4, a).buf(5, rtab).buf(6, ks).buf(7, vs);
+      e.groups(MTLSizeMake(T, cfg.H, 1), MTLSizeMake(256, 1, 1));
+    }
     lin(e, ao, y.Wo, u0, T, cfg.D, cfg.H * Dh, false, 0, &y.qWo);
   }
   // Routed experts, grouped (default): each expert's MXFP4 weights read once for every (row, pick) pair that chose

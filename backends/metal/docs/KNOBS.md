@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 705 knobs: 59 same-bits, 121 bit-changing, 287 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 90 experimental, 148 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 706 knobs: 59 same-bits, 122 bit-changing, 287 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 90 experimental, 148 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -23,7 +23,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `FN_ATTN_P16` | 0 | 0 | 1 | 0 | bit-changing | flash-next | Flash-Next attn_fn (decode / verify rows, QSA tiles): bf16 P instead of the hi/lo split (PPrec HiLo, the exact default since 22 Nov); on in `legacy` |
 | `FN_ROUTER_BF16` | 0 | 0 | 1 | 0 | bit-changing | flash-next | Flash-Next prefill (>= FN_ROUTER_GEMM rows): bf16 router logits (the bf16 GEMM) instead of fp32 (split-K GEMM, fp32 out, as decode); on in `legacy` |
 
-## correctness (121)
+## correctness (122)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -148,6 +148,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `NC_FUSE` | bit-changing | all | 1 | 1 | 1 | 1 | NemoChonk (Mac): fuse each wide-residual write with the next reads; same bits |
 | `NC_MOE_MMA` | bit-changing | all | 1 | 1 | 1 | 1 | NemoChonk (Spark): prefill-row routed experts on the tensor cores (k_xmma: bf16 mma of the exactly dequantised MXFP4 weights, f32 sums in another order; a reorder, KL-gated). 0 = per-pair GEMV |
 | `NC_MOE_MMA_DECODE_MIN` | bit-changing | all | 160 | 160 | 160 | 160 | NemoChonk (Spark): a step whose decode rows carry at least this many expert pairs (160 = 16 decoders) runs them on the tensor-core experts too (k_xmma: a reorder, through the formal D10 gate 18 Dec; never in a verify step); 0 = decode rows always on the per-pair arithmetic |
+| `NC_ATT_CHUNK` | bit-changing | all | 0 | 0 | 0 | 0 | OPT-IN: NemoChonk-Nano (Mac, NAX): attention over a row's keys in chunks of 128 side by side, all heads from one read of their K / V rows on the tensor units, for up to 2,048 keys (all of them, or the indexer's). fp32 sums in another order, softmax weights as halves (D16 reorder, KL-gated) |
 
 ## perf (296)
 

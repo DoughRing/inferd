@@ -18,6 +18,7 @@ struct NcConv { int T, C, ld; };
 struct NcGdp { int T, H, dk, dv, NH, ld, boff, doff, zoff; float scale, eps; int tape; float glo; };  // glo < 0: g clamped to [glo, 0] (Flash: -20)
 // Dense causal attention, one sequence: q rows [T][H][Dh] (stride ldq), cache [pos][Dh] bf16 (1 KV head)
 struct NcAttn { int T, H, Dh, ctx, ldq; float scale; };
+struct NcAtt { int T, ctx, ldq, chunks, topk; float scale; };  // nc_att_chunk: chunks of 128 keys a row
 struct NcKv { int T, Dh, ctx, ld, koff, voff; };
 struct NcAct { int n, ld, cols; float clamp; };
 struct NcRoute { int T, E, K; float scale; int logit; };  // logit: the router bias is added to the logit (Flash), else to the sigmoid score (Nano)

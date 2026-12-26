@@ -26,6 +26,9 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 - **`NC_MOE_LAYOUT=2` (opt-in): the experts' first matrix in blocks as well**, 32 outputs x 64 columns, read once for a decode step's
   rows that share an expert and once for up to 64 rows of a prompt. 4 / 16 / 64 / 128 agents 176 / 287 / 640 / 825 -> 198 / 338 / 830 /
   958 tok/s, prompts +3% (chunks of more than 256 rows keep their bits, decode steps do not).
+- **NemoChonk-Nano on the Mac, `NC_ATT_CHUNK=1` (opt-in): the 2,048 keys that a row attends to are spread over the GPU's cores** in
+  chunks of 128, on the tensor units, instead of going through four threadgroups one after the other. One stream 60 -> 68 tok/s,
+  prompts +7%. Another order of sums, so not the same bits.
 
 ### Changed
 - **NemoChonk with the MTP head: the drafter computes a row only as far as it is used** (Mac): rows that give no draft, all of a prompt's but
