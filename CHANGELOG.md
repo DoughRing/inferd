@@ -78,6 +78,10 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   prompt can start only where a snapshot of the recurrent state was saved, and a question that came alone left one only at its own
   end. A prompt of some 9,000 tokens or more now also saves one about 1,000 tokens before its end. Mac Studio M5 Ultra, 64 GPU
   cores, 30,000 tokens: the second question has its first token after 0.6 s instead of 9.3, the first one 0.07 s later than before.
+- **NemoChonk on the Mac: contexts up to 1M tokens cost no extra memory** with `--kv`: `nc_server` kept a score for each row of its
+  largest step and each token of `--context`, 33 GiB at 1,048,576 on a Mac Studio, however short the prompts were. The table is
+  now as wide as the longest text in a step, 8 GiB at most there. 128 agents with contexts up to 1M start in 109 GiB with `--kv 40`,
+  before in 134. While a text of more than 262,144 tokens is read, a step has fewer prompt rows. Same bits.
 
 ### Changed
 - **NemoChonk with the MTP head: the drafter computes a row only as far as it is used** (Mac): rows that give no draft, all of a prompt's but

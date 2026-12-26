@@ -244,6 +244,11 @@ struct Model {
   bool dsa = false;  // max_ctx > topk: the indexer runs (its key cache is written on every step)
   std::vector<id<MTLBuffer>> ixk;  // per attention layer: [row][128] f32
   id<MTLBuffer> ixln, ixqo, ixkwo, ixsc, ixidx, ixcnt;
+  // ixsc, the indexer's scores [row][key], is as wide in a step as the step's longest sequence. It has room for all rows of a step up to
+  // kScoreCtx keys; with a longer sequence in it a step has fewer (rows_at), max_out + 512 at least. [rows][max_ctx] was 33 GiB at 1M
+  static constexpr int kScoreCtx = 262144;
+  size_t ixcells = 0;
+  int rows_at(int keys) const { return dsa ? (int)std::min<size_t>(max_tokens, ixcells / keys) : max_tokens; }
   std::vector<Layer> Ls;
   id<MTLBuffer> embed, head, fnorm_w;
   float fr[3];
@@ -470,7 +475,8 @@ struct Model {
     rtab = bufb(T * 16); stab = bufb((size_t)n_slots * 16); otab = bufb(std::max<size_t>(max_out, T) * 4); fout = bufb(std::max<size_t>(max_out, n_slots) * D * 2);
     if (dsa) {
       ixln = bufb(T * D * 2); ixqo = bufb(T * cfg.ixH * 128 * 2); ixkwo = bufb(T * (128 + cfg.ixH) * 2);
-      ixsc = bufb(T * (size_t)max_ctx * 4); ixidx = bufb(T * (size_t)cfg.topk * 4); ixcnt = bufb(T * 4);
+      ixcells = std::max(T * std::min(max_ctx, kScoreCtx), std::min<size_t>(T, max_out + 512) * max_ctx);
+      ixsc = bufb(ixcells * 4); ixidx = bufb(T * (size_t)cfg.topk * 4); ixcnt = bufb(T * 4);
     }
   }
 
@@ -750,7 +756,7 @@ struct Model {
     const bool tile = ix_tile && p.n > 1;  // NC_IX_TILE: each key read once per 16 rows (same per-(row, key) code)
     a.T = p.n;
     e.k(nm[p.mma ? 2 : tile ? 1 : 0][ixq]).buf(0, BufRef(ixqo, (size_t)p.r0 * a.ldq * 2)).buf(1, BufRef(ixkwo, (size_t)p.r0 * a.ldk * 2))
-        .buf(2, ixk[y.aidx]).buf(3, BufRef(ixsc, (size_t)p.r0 * a.ctx * 4)).args(4, a).buf(5, BufRef(rtab, (size_t)p.r0 * 16))
+        .buf(2, ixk[y.aidx]).buf(3, BufRef(ixsc, (size_t)p.r0 * a.sw * 4)).args(4, a).buf(5, BufRef(rtab, (size_t)p.r0 * 16))
         .buf(6, ixs[y.aidx]).args(7, p.keys).args(8, p.from).buf(12, kvblk);
     if (p.mma) e.groups(MTLSizeMake((p.keys + 127) / 128, (p.n + 15) / 16, 1), MTLSizeMake(128, 1, 1));
     else e.groups(MTLSizeMake((p.keys - p.from + 7) / 8, tile ? (p.n + 15) / 16 : p.n, 1), MTLSizeMake(256, 1, 1));
@@ -778,7 +784,7 @@ struct Model {
     e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(Dh, 1, 1));
     NcAttn a{T, cfg.H, Dh, max_ctx, N, 1.f / std::sqrt((float)Dh)};
     if (dsa) {  // the indexer's keys for these rows (every step), then the selection when a row has > topk keys
-      NcIx ix{T, cfg.ixH * 128, ixr, max_ctx, 1.f / std::sqrt(128.f) / std::sqrt((float)cfg.ixH), cfg.ixH};
+      NcIx ix{T, cfg.ixH * 128, ixr, max_ctx, 1.f / std::sqrt(128.f) / std::sqrt((float)cfg.ixH), cfg.ixH, maxn};
       e.par().k(ixq == 0 ? "nc_ix_k" : ixq == 1 ? "nc_ix_k_b16" : "nc_ix_k_q8").buf(0, ixkwo).buf(1, y.ixkn_w).buf(2, y.ixkn_b)
           .buf(3, ixk[y.aidx]).args(4, ix).buf(5, rtab).buf(6, ixs[y.aidx]).buf(12, kvblk);
       e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(128, 1, 1));
@@ -788,7 +794,7 @@ struct Model {
         lin(e, ixln, y.ixq, ixqo, T, cfg.ixH * 128, cfg.D, false, 0, &y.qixq);
         if (ix_parts.empty()) ix_scores(e, y, ix, {0, T, 0, maxn, false});
         for (const IxPart& p : ix_parts) ix_scores(e, y, ix, p);
-        NcSel sl{T, cfg.topk, max_ctx};
+        NcSel sl{T, cfg.topk, max_ctx, maxn};
         e.k(ix_radix ? "nc_ix_topk_radix" : "nc_ix_topk").buf(0, ixsc).buf(1, ixidx).buf(2, ixcnt).args(3, sl).buf(4, rtab).buf(12, kvblk);
         e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(1024, 1, 1));
         if (att_chunk) {
@@ -1178,7 +1184,7 @@ struct Model {
     // measured (quick64 4k, 2 runs): grouping wins for 1 row (+6%), loses at 4-32 decoders (-5%), so the default
     // groups steps whose grouped rows are <= NC_GROUP_MAX (2); same bits either way
     if (moe_tg > group_max) moe_tg = 0;
-    if (T > max_tokens || n_out > max_out || S > max_seqs) {
+    if (T > rows_at(maxn) || n_out > max_out || S > max_seqs) {
       fprintf(stderr, "nemochonk: step too large (T %d, n_out %d, S %d)\n", T, n_out, S);
       exit(1);
     }

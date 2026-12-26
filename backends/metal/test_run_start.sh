@@ -213,6 +213,8 @@ out=$(INFERD_RAM_GB=256 $R start --port $P1 --model $T/nemo --agents 128 --conte
 check "... 128 x 262144 do not fit as whole contexts" eval 'has "needs about" && has "lower --agents or --context"'
 out=$(INFERD_RAM_GB=256 $R start --port $P1 --model $T/nemo --agents 128 --context 262144 --kv 40 --dry-run 2>&1)
 check "... and do with --kv 40" eval '[[ $(line "engine    ") == *" NC_KV_GIB=40 ./build/nc_server $T/nemo $SOCK1 128 262144 512 0" ]] && has "40 GiB of K / V for all agents" && [[ $out != *"needs about"* ]]'
+out=$(INFERD_RAM_GB=256 $R start --port $P1 --model $T/nemo --agents 128 --context 1048576 --kv 40 --dry-run 2>&1)
+check "... contexts up to 1M take no more" eval '[[ $(line "engine    ") == *" 128 1048576 512 0" ]] && has "123.4 of 224.0 GiB estimated"'
 out=$(INFERD_RAM_GB=256 $R start --port $P1 --model $T/nemo --kv 200 --agents 256 --context 262144 --dry-run 2>&1)
 check "a --kv over the budget says so" eval 'has "200 GiB of K / V for all agents, needs about" && has "lower --kv, --agents or --context"'
 out=$(INFERD_RAM_GB=256 $R start --port $P1 --model $T/nemo --kv-min 8 --kv-max 64 --dry-run 2>&1)

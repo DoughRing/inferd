@@ -209,9 +209,14 @@ int main(int argc, char** argv) {
       if (seg > pf_rows && n >= pf_rows && !(turns && n == seg && seg % pf_rows >= 17)) n -= n % pf_rows;
       return n;
     };
-    // take_prefill(pre, budget, add): pre = the prefilling requests in arrival order; add(r, pos, n) for each chunk, in
-    // step order; returns the budget left.
-    auto take_prefill = [&](const std::vector<Req*>& pre, int budget, const std::function<void(Req*, int, int)>& add) {
+    // take_prefill(pre, budget, seqs, add): pre = the prefilling requests in arrival order; seqs = what the step has already;
+    // add(r, pos, n) for each chunk, in step order; returns the budget left. A step with a very long text has fewer rows.
+    auto take_prefill = [&](const std::vector<Req*>& pre, int budget, const std::vector<nc::Model::Seq>& seqs,
+                            const std::function<void(Req*, int, int)>& add) {
+      int keys = 1;
+      for (const auto& q : seqs) keys = std::max(keys, q.pos0 + q.n);
+      for (const Req* r : pre) keys = std::max(keys, std::min(goal(r), (int)r->fed.size() + budget));
+      if (const int most = m.rows_at(keys) - (int)seqs.size(); most < budget) budget = chunk_n(budget, most);
       auto rank = [&](const Req* r) { return left(r) / (1 + r->waited); };
       std::vector<Req*> ord, lg;
       for (Req* r : pre) (pf_short > 0 && rank(r) <= pf_short ? ord : lg).push_back(r);
@@ -395,7 +400,7 @@ int main(int argc, char** argv) {
         if (!pre.empty()) {
           std::vector<nc::Model::Seq> seqs;
           std::vector<Req*> who;
-          take_prefill(pre, turn > kDecode ? pf_chunk : pre.size() < rs.size() ? pf_rows : pf_idle, [&](Req* r, int pos, int n) {
+          take_prefill(pre, turn > kDecode ? pf_chunk : pre.size() < rs.size() ? pf_rows : pf_idle, seqs, [&](Req* r, int pos, int n) {
             seqs.push_back(part(r, pos, n));
             who.push_back(r);
           });
@@ -647,7 +652,7 @@ int main(int argc, char** argv) {
           Req* r = static_cast<Req*>(x);
           if (!r->cancelled && !r->ended && !r->decoding && reads(turn, r)) pre.push_back(r);
         }
-        take_prefill(pre, turn > kDecode ? pf_chunk : who.empty() ? pf_idle : pf_rows, [&](Req* r, int pos, int n) {
+        take_prefill(pre, turn > kDecode ? pf_chunk : who.empty() ? pf_idle : pf_rows, seqs, [&](Req* r, int pos, int n) {
           seqs.push_back(part(r, pos, n));
           who.push_back(r);
         });

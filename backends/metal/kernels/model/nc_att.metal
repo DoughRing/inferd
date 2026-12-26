@@ -187,7 +187,7 @@ kernel void nc_ix_score_mma(device bfloat* Q [[buffer(0)]], device const bfloat*
     const auto ix = d.get_multidimensional_index(i);
     const int t = t0 + int(ix[1]), s = s0 + int(ix[0]);
     if (t >= a.T || s > rt[t].y) continue;
-    Sc[(size_t)t * a.ctx + s] = is_same_v<KT, int8_t> ? v[i] * KS[base + int(ix[0])] : v[i];
+    Sc[(size_t)t * a.sw + s] = is_same_v<KT, int8_t> ? v[i] * KS[base + int(ix[0])] : v[i];
   }
 }
 #define NC_IXM(N, KT) \

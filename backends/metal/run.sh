@@ -299,11 +299,12 @@ metal_budget() {
 # 238.05 + 18.606 N C / 1e6 + 0.0681 N + 1.68 C / 1e6 (the same tower and margin as Nano). Default 64 x 65536: ~321 GiB.
 # These starts had room for 512 prompt rows a step. Now it is NC_PF_IDLE rows (nc_server: 8,192 with 192 GB or more, else 2,048), and
 # each takes 4 bytes a token of context (the indexer's scores) and s / 1,024 GiB of other scratch (from the buffers' sizes; Nano:
-# within 0.1 GiB of 20 starts on the 256 GB Mac Studio, 1 to 128 agents x 8,192 to 98,304, with 2,048 and 8,192 rows).
+# within 0.1 GiB of 20 starts on the 256 GB Mac Studio, 1 to 128 agents x 8,192 to 98,304, with 2,048 and 8,192 rows). The scores
+# have room for all rows up to 262,144 tokens, past that for fewer, but never for fewer than 512 + N (rows_at in model.h).
 # NC_KV_GIB (--kv): that many GiB in place of N x C tokens. What still grows with C then is the indexer's score table; and as N can be
 # large then, two snapshots for each slot are counted too (the size of its state).
 nc_est() {  # N C MTP(0|1) -> estimated GiB in REPLY (the engine's allocation + the tower + the margin); NC_FLASH=1: Flash
-  local -F f a b c s k kv=${NC_KV_GIB:-0}
+  local -F f a b c s k t kv=${NC_KV_GIB:-0}
   local -i rows=${NC_PF_IDLE:--1}
   (( rows < 0 )) && rows=$(( RAM_GB >= 192 ? 8192 : 2048 ))
   if (( ${NC_FLASH:-0} )); then  # Flash: exact only (its 8-bit caches were not measured; NC_KV8 keeps this, larger, estimate)
@@ -313,7 +314,10 @@ nc_est() {  # N C MTP(0|1) -> estimated GiB in REPLY (the engine's allocation + 
   else
     if (( $3 )); then f=56.05 a=12.930 b=0.0319 c=1.73 s=0.43; else f=54.14 a=11.434 b=0.0311 c=1.94 s=0.39; fi
   fi
-  (( rows > 512 )) && f=$(( f + (rows - 512) * (s / 1024 + 4.0 * $2 / 1073741824) ))
+  if (( rows > 512 )); then  # t: the scores beyond those of the 512 + N rows that c and a hold
+    t=$(( (rows + $1) * 1.0 * ($2 < 262144 ? $2 : 262144) - (512.0 + $1) * $2 ))
+    f=$(( f + (rows - 512) * s / 1024 + (t > 0 ? t : 0) * 4 / 1073741824 ))
+  fi
   # MTP: what a request keeps of each draft it may have in a step is 9% of its state (b) (nc_gdp_scan_draft)
   local -i r=${NC_DRAFT_DEPTH:-0}
   (( ${NC_DRAFT_COPY:-0} )) && r=7

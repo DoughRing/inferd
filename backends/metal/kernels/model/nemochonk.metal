@@ -974,7 +974,7 @@ kernel void nc_ix_score(device const bfloat* Q [[buffer(0)]], device const bfloa
     const float d = simd_sum(dot(float4(float(q[0]), float(q[1]), float(q[2]), float(q[3])), kv));
     score = fma(float(KW[(size_t)t * a.ldk + 128 + h]) * a.wscale, max(d, 0.f), score);
   }
-  if (lane == 0) Sc[(size_t)t * a.ctx + s] = score;
+  if (lane == 0) Sc[(size_t)t * a.sw + s] = score;
 }
 inline uint ord_key(float f) { const uint u = as_type<uint>(f); return (u & 0x80000000u) ? ~u : (u | 0x80000000u); }
 // per row: the topk keys with the largest scores (ties: lower key first), listed in ascending key order, as cache rows; rows
@@ -993,7 +993,7 @@ kernel void nc_ix_topk(device const float* Sc [[buffer(0)]], device int* idx [[b
     if (tid == 0) cnt[t] = n;
     return;
   }
-  device const float* sc = Sc + (size_t)t * a.ctx;
+  device const float* sc = Sc + (size_t)t * a.sw;
   // the largest threshold th with count(key >= th) >= topk, bit by bit from the top; RADIX (NC_IX_RADIX, lane ncopt
   // 19 Dec): the same value (the topk-th largest key) by an 8-bit radix select, 4 passes over the row instead of 32
   uint th = 0;
@@ -1246,7 +1246,7 @@ kernel void nc_ix_score_t(device const bfloat* Q [[buffer(0)]], device const bfl
       const float d = simd_sum(dot(float4(float(q[0]), float(q[1]), float(q[2]), float(q[3])), kv));
       score = fma(float(KW[(size_t)t * a.ldk + 128 + h]) * a.wscale, max(d, 0.f), score);
     }
-    if (lane == 0) Sc[(size_t)t * a.ctx + s] = score;
+    if (lane == 0) Sc[(size_t)t * a.sw + s] = score;
   }
 }
 #define NC_IXST(N, Q) template [[host_name(N)]] kernel void nc_ix_score_t<Q, 16>(device const bfloat*, device const bfloat*, device const void*, device float*, constant NcIx&, device const int4*, device const float*, constant int&, device const int*, uint2, uint, uint);

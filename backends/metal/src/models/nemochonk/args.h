@@ -25,8 +25,8 @@ struct NcMoe { int T, K, S, sorted; float eps; };  // nc_moe_e2_rows: S threadgr
 // DSA lightning indexer (contexts past topk keys): LayerNorm with bias; per-key scores sum_h w_h relu(q_h . k);
 // per-row top-k key list (ascending key order) for the sparse attention.
 struct NcLn { int T, D, ld; float eps; };
-struct NcIx { int T, ldq, ldk, ctx; float wscale; int nh; };  // nh indexer heads (Nano 4, Flash 8)
-struct NcSel { int T, topk, ctx; };
+struct NcIx { int T, ldq, ldk, ctx; float wscale; int nh, sw; };  // nh indexer heads (Nano 4, Flash 8), sw: the width of the scores
+struct NcSel { int T, topk, ctx, sw; };
 // Ragged steps: per row int4 {slot, pos, index in its sequence, sequence}; per sequence int4 {first row, rows, slot, 0}.
 // K, V and indexer keys are kept in blocks of kNcBlk positions; blk [slot][ctx / kNcBlk] names the block of each stretch of a
 // slot's positions (kv_pool.h). nc_row: the cache row of a slot's position
