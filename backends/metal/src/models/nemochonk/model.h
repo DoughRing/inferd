@@ -442,7 +442,7 @@ struct Model {
     moffs = bufb((cfg.E + 1) * 4); mperm = bufb(R * 4); minv = bufb(R * 4); mxs = bufb(R * cfg.Lat * 2);
     if (moe_layout) {
       mpart = bufb(std::max<size_t>(256, (sort_min > kSumRows ? T : std::min<size_t>(T, kSumRows)) * 8) * cfg.Lat * 4);
-      mgrp = bufb((R / 64 + cfg.E) * 16); margs = bufb(12);
+      mgrp = bufb((std::max<size_t>(R / 64, kFewTiles) + cfg.E) * 16); margs = bufb(24);
     }
     imap = bufb(T * 4); imgb = bufb(T * D * 2);
     xplan = bufb(((T + kChunkRows - 1) / kChunkRows) * xplan_ints(kChunkRows * cfg.K) * 4);
@@ -814,20 +814,27 @@ struct Model {
         .buf(0, A).buf(1, w).buf(2, s).buf(3, dummy).buf(4, moffs).buf(5, C).args(6, R).args(7, N).args(8, K).args(9, E);
     e.groups(MTLSizeMake((N + 63) / 64, std::min(R, (R + bm - 1) / bm + E - 1), 1), MTLSizeMake(32, 2, 2));
   }
-  void experts_sorted(Enc& e, const Layer& y, int T) {
-    const int R = T * cfg.K, Lat = cfg.Lat, Fe = cfg.Fe;
-    struct { int R, E; } sa{R, cfg.E};
+  // the pairs by expert (moffs: where each starts, mperm, minv), then their latent rows in that order (mxs)
+  void sort_pairs(Enc& e, int T) {
+    struct { int R, E; } sa{T * cfg.K, cfg.E};
     e.k("moe_sort").buf(0, idx).buf(1, moffs).buf(2, mperm).buf(3, minv).args(4, sa);
     e.groups(MTLSizeMake(1, 1, 1), MTLSizeMake(1024, 1, 1));
-    struct { int K, div; } ga{Lat, cfg.K};
+  }
+  void gather_pairs(Enc& e, int T) {
+    struct { int K, div; } ga{cfg.Lat, cfg.K};
     e.k("moe_gather").buf(0, lat).buf(1, mperm).buf(2, mxs).args(3, ga);
-    e.threads(MTLSizeMake(Lat, R, 1), MTLSizeMake(256, 1, 1));
+    e.threads(MTLSizeMake(cfg.Lat, T * cfg.K, 1), MTLSizeMake(256, 1, 1));
+  }
+  void experts_sorted(Enc& e, const Layer& y, int T) {
+    const int R = T * cfg.K, Lat = cfg.Lat, Fe = cfg.Fe;
+    sort_pairs(e, T);
+    gather_pairs(e, T);
     gather_mm(e, BufRef(mxs), y.e1w, y.e1s, eh, R, Fe, Lat);   // sorted rows
     relu2(e, eh, R, Fe, true);
     if (!moe_layout) gather_mm(e, BufRef(eh), y.e2w, y.e2s, ye, R, Lat, Fe);  // sorted rows; nc_moe_comb reads them through inv
   }
   // ---- NC_MOE_LAYOUT: the routed experts' matrices in the order a step reads them (kernels/model/nc_moe.metal), made at start
-  // in place of the checkpoint's rows. 1: the second matrix by column
+  // in place of the checkpoint's rows. 1: the second matrix by column; 2: also the first in blocks
   const int moe_layout = [&] {
     const int v = knob::i(KN::NC_MOE_LAYOUT);
     const char* why = !v ? "" : !g.nax ? "this GPU has no neural accelerators"
@@ -857,12 +864,54 @@ struct Model {
       });
       g.release(y.e2w); g.release(y.e2s);
       y.e2w = w; y.e2s = s;
+      if (moe_layout < 2) return;
+      w = bufb(E * Fe * Lat / 2); s = bufb(E * Fe * Lat / 32);
+      at_start("NC_MOE_LAYOUT", [&](Enc& e) {
+        e.k("nc_moe_e1_pack").buf(0, y.e1w).buf(1, w);
+        e.threads(MTLSizeMake(Lat / 4, Fe, E), MTLSizeMake(192, 4, 1));
+        e.k("nc_moe_e1_pack_s").buf(0, y.e1s).buf(1, s);
+        e.threads(MTLSizeMake(Lat / 32, Fe, E), MTLSizeMake(24, 8, 1));
+      });
+      g.release(y.e1w); g.release(y.e1s);
+      y.e1w = w; y.e1s = s;
     };
     for (Layer& y : Ls) layer(y);
     if (has_mtp) layer(mtp);
-    fprintf(stderr, "nemochonk: NC_MOE_LAYOUT=%d: the experts' second matrix by column\n", moe_layout);
+    fprintf(stderr, "nemochonk: NC_MOE_LAYOUT=%d: the experts' second matrix by column%s\n", moe_layout, moe_layout > 1 ? ", the first in blocks" : "");
   }
-  static constexpr int kSumRows = 256;
+  static constexpr int kSumRows = 256, kPairRows = 32, kFewTiles = 1024;  // kMoeFew
+  // The first half with its matrix in blocks, the activation included: lat -> eh. Up to 8 rows pair by pair in the router's
+  // order: two picks of one expert are rare. More rows in expert order (minv: where a pair went): up to kPairRows on
+  // simdgroups, two rows of an expert at a time, each with the bits it has alone. From there on only the experts that one or two rows
+  // picked; the others, and prompts, on the tensor units
+  void experts_e1(Enc& e, const Layer& y, int T) {
+    const struct { int K; float clamp; } a{cfg.K, cfg.clamp};
+    if (T <= 8) {
+      e.k("nc_moe_e1_rows_1").buf(0, lat).buf(1, y.e1w).buf(2, y.e1s).buf(3, idx).buf(4, eh).args(5, a).buf(6, idx);
+      e.groups(MTLSizeMake(cfg.Fe / 64, T * cfg.K, 1), MTLSizeMake(256, 1, 1));
+      return;
+    }
+    const bool decode = T <= kSumRows, pairs = T <= kPairRows;
+    if (decode) {
+      const struct { int R, few, wide, wide_few; } pa{T * cfg.K, pairs ? T : 2, cfg.Fe / 128, cfg.Fe / 64};
+      e.k("nc_moe_plan").buf(0, idx).buf(1, mperm).buf(2, minv).buf(3, mgrp).buf(4, margs).args(5, pa);
+      e.groups(MTLSizeMake(1, 1, 1), MTLSizeMake(cfg.E, 1, 1));
+    } else {
+      sort_pairs(e, T);
+      moe_tiles(e, T);
+      e.par();  // the gather below: both read only the order
+    }
+    if (!pairs) {
+      gather_pairs(e, T);
+      e.k("nc_moe_e1_tile").buf(0, mxs).buf(1, y.e1w).buf(2, y.e1s).buf(3, mgrp).buf(4, eh).args(5, a);
+      e.indirect(margs, 0, MTLSizeMake(128, 1, 1));
+    }
+    if (decode) {
+      if (!pairs) e.par();
+      e.k("nc_moe_e1_rows_2").buf(0, lat).buf(1, y.e1w).buf(2, y.e1s).buf(3, BufRef(mgrp, kFewTiles * 16)).buf(4, eh).args(5, a).buf(6, mperm);
+      e.indirect(margs, 12, MTLSizeMake(256, 1, 1));
+    }
+  }
   // The second half with its matrix by column. Up to kSumRows rows: eh -> lat2, with the weighted sum over a row's experts
   // (true). More rows are prompts, in expert order: eh -> ye, for nc_moe_comb (false)
   bool experts_e2(Enc& e, const Layer& y, int T) {
@@ -876,14 +925,14 @@ struct Model {
       e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(cfg.Lat, 1, 1));
       return true;
     }
-    moe_tiles(e, T);
+    if (moe_layout < 2) moe_tiles(e, T);  // else experts_e1 has made them
     e.k("nc_moe_e2_tile").buf(0, eh).buf(1, y.e2w).buf(2, y.e2s).buf(3, mgrp).buf(4, ye);
-    e.indirect(margs, 0, MTLSizeMake(128, 1, 1));
+    e.indirect(margs, 12, MTLSizeMake(128, 1, 1));
     return false;
   }
-  // each expert's rows in tiles of up to 64: moe_sort's offsets -> mgrp, and the grid of the tile kernel -> margs
+  // each expert's rows in tiles of up to 64: moe_sort's offsets -> mgrp, and the grids of the two halves' kernels -> margs
   void moe_tiles(Enc& e, int T) {
-    const struct { int R, wide; } a{T * cfg.K, cfg.Lat / 128};
+    const struct { int R, wide1, wide2; } a{T * cfg.K, cfg.Fe / 128, cfg.Lat / 128};
     e.k("nc_moe_tiles").buf(0, moffs).buf(1, mgrp).buf(2, margs).args(3, a);
     e.groups(MTLSizeMake(1, 1, 1), MTLSizeMake(cfg.E, 1, 1));
   }
@@ -947,8 +996,9 @@ struct Model {
     // the gated-delta scan, which goes token by token and leaves most cores idle (8,192 rows: 2.52 -> 2.41 s, 64 GPU cores)
     e.par();
     lin(e, sc, y.down, lat, T, cfg.Lat, cfg.D, false, 0, &y.qdown);
-    sorted_step = g.nax && T >= sort_min;
-    if (sorted_step) experts_sorted(e, y, T);
+    sorted_step = moe_layout > 1 ? T > 8 : g.nax && T >= sort_min;  // eh in expert order
+    if (moe_layout > 1) experts_e1(e, y, T);
+    else if (sorted_step) experts_sorted(e, y, T);
     else if (moe_grouped) experts_grouped(e, y, T);
     else {
       gqmv(e, lat, cfg.Lat, lhs, idx, y.e1w, y.e1s, eh, R, cfg.Fe, cfg.Lat);

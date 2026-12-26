@@ -156,10 +156,10 @@ kernel void nc_moe_e2_norm(device const float* part [[buffer(0)]], device const 
 }
 
 // ---- prompt chunks: the pairs are in expert order (moe_sort). Each expert's rows are cut into tiles of 64 and a rest:
-// grp [g] = {expert, first pair, rows, 0}, args = {a.y, tiles, 1}, the grid of the kernel that computes them
-// (a.y threadgroups a tile). a: pairs, threadgroups a tile. grid 1, 512 threads
+// grp [g] = {expert, first pair, rows, 0}, args = {a.y, tiles, 1, a.z, tiles, 1}, the grids of the kernels that compute the
+// two halves (a.y and a.z threadgroups a tile). a: pairs, a.y, a.z. grid 1, 512 threads
 kernel void nc_moe_tiles(device const int* off [[buffer(0)]], device int4* grp [[buffer(1)]], device uint* args [[buffer(2)]],
-                         constant int2& a [[buffer(3)]], uint e [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                         constant packed_int3& a [[buffer(3)]], uint e [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
                          uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup int tot[16];
   const int r0 = off[e], n = (e < 511 ? off[e + 1] : a.x) - r0, k = (n + 63) / 64;
@@ -169,7 +169,7 @@ kernel void nc_moe_tiles(device const int* off [[buffer(0)]], device int4* grp [
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint q = 0; q < 16; q++) { if (q < sg) g += tot[q]; all += tot[q]; }
   for (int q = 0; q < k; q++) grp[g + q] = int4(e, r0 + q * 64, min(64, n - q * 64), 0);
-  if (e == 0) { args[0] = a.y; args[1] = all; args[2] = 1; }
+  if (e == 0) { args[0] = a.y; args[1] = all; args[2] = 1; args[3] = a.z; args[4] = all; args[5] = 1; }
 }
 
 // y [pair][768] = W2 h for a tile, on the tensor units, 32 outputs a simdgroup (block nb). An expert's weights are read once for
@@ -275,4 +275,227 @@ kernel void nc_moe_e2_tile(device bfloat* h [[buffer(0)]], device const uint* w 
   if (g.z <= 16) moe_e2_regs(h, w, s, g, y, nb, lane);
   else if (g.z <= 32) moe_e2_tile<32>(h, w, s, g, y, W[sg], nb, lane);
   else moe_e2_tile<64>(h, w, s, g, y, W[sg], nb, lane);
+}
+
+// ---- the first matrix in blocks of 32 outputs x 64 columns, 1,024 bytes (nc_blk.metal says why). An output's 64 columns are 16
+// groups of four, a ushort each; group 4 v + c is stored at 4 c + v, so that a lane which has columns 4 c .. 4 c + 3 of each
+// 16 (MmaLane) reads its four groups as one uint2. The scale of (output n, k / 32) is byte (n / 32) 768 + (k / 64) 64 + (n % 8) 8
+// + (k / 32) % 2 4 + (n % 32) / 8 of its expert: the eight that such a lane needs are in a row.
+// grid (192 groups, 4096, E)
+kernel void nc_moe_e1_pack(device const ushort* w [[buffer(0)]], device ushort* o [[buffer(1)]], uint3 id [[thread_position_in_grid]]) {
+  const uint j = id.x, n = id.y;
+  o[(size_t)id.z * (4096 * 192) + n / 32 * 6144 + j / 16 * 512 + n % 32 * 16 + j % 4 * 4 + j / 4 % 4] = w[((size_t)id.z * 4096 + n) * 192 + j];
+}
+// grid (24, 4096, E)
+kernel void nc_moe_e1_pack_s(device const uchar* s [[buffer(0)]], device uchar* o [[buffer(1)]], uint3 id [[thread_position_in_grid]]) {
+  const uint b = id.x, n = id.y;
+  o[(size_t)id.z * (4096 * 24) + n / 32 * 768 + b / 2 * 64 + (n % 8 * 2 + b % 2) * 4 + n % 32 / 8] = s[((size_t)id.z * 4096 + n) * 24 + b];
+}
+struct NcMoeUp { int K; float clamp; };
+// nc_relu2_r's squared ReLU of the rounded sum
+inline bfloat moe_act(float h, float clamp) {
+  const float v = max(float(bfloat(clamp * precise::tanh(float(bfloat(h)) / clamp))), 0.f);
+  return bfloat(v * v);
+}
+
+// The pairs of a decode step (up to 4,096) by expert, in one pass: perm [i] = the pair at place i, inv its inverse. An expert
+// goes by its rows in the step: up to a.few are tiles of two for the simdgroups (nc_moe_e1_rows_2), which are faster while an expert has
+// one or two, more are tiles of up to 64 for the tensor units (nc_moe_e1_tile). The two add up in different orders, and which row comes
+// last to an expert is chance (threads race for the places, as in moe_sort), so all rows of an expert go the same way.
+// grp and args as nc_moe_tiles: the tensor units' tiles first, the simdgroups' from grp [kMoeFew] and args [3] on, wide and
+// wide_few threadgroups each. moe_sort counts on one thread and takes 24 us a layer. grid 1, 512 threads
+constant constexpr int kMoeFew = 1024;
+struct NcMoePlan { int R, few, wide, wide_few; };
+kernel void nc_moe_plan(device const int* idx [[buffer(0)]], device int* perm [[buffer(1)]], device int* inv [[buffer(2)]],
+                        device int4* grp [[buffer(3)]], device uint* args [[buffer(4)]], constant NcMoePlan& a [[buffer(5)]],
+                        uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                        uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup atomic_int cnt[512];
+  threadgroup int start[512];
+  threadgroup int3 tot[16];
+  atomic_store_explicit(&cnt[tid], 0, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  int q[8];
+  for (int i = 0; i < 8; i++) if ((int)tid + i * 512 < a.R) q[i] = atomic_fetch_add_explicit(&cnt[idx[tid + i * 512]], 1, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int n = atomic_load_explicit(&cnt[tid], memory_order_relaxed), k = n > a.few ? (n + 63) / 64 : 0, f = k ? 0 : (n + 1) / 2;
+  int3 at = int3(simd_prefix_exclusive_sum(n), simd_prefix_exclusive_sum(k), simd_prefix_exclusive_sum(f));
+  const int3 sum = int3(simd_sum(n), simd_sum(k), simd_sum(f));
+  if (lane == 0) tot[sg] = sum;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  int2 all = 0;
+  for (uint i = 0; i < 16; i++) { if (i < sg) at += tot[i]; all += tot[i].yz; }
+  start[tid] = at.x;
+  for (int i = 0; i < k; i++) grp[at.y + i] = int4(tid, at.x + i * 64, min(64, n - i * 64), 0);
+  for (int i = 0; i < f; i++) grp[kMoeFew + at.z + i] = int4(tid, at.x + i * 2, min(2, n - i * 2), 0);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int i = 0; i < 8; i++) {
+    const int p = tid + i * 512;
+    if (p >= a.R) break;
+    const int o = start[idx[p]] + q[i];
+    perm[o] = p; inv[p] = o;
+  }
+  if (tid == 0) { args[0] = a.wide; args[1] = all.x; args[2] = 1; args[3] = a.wide_few; args[4] = all.y; args[5] = 1; }
+}
+
+// Decode steps: y = act(W1 x) on simdgroups. A simdgroup makes 8 outputs, a lane has a quarter of one's columns. R = 1: pair by pair in
+// the router's order, grp = the picks; R = 2: two rows of one expert share the weights read, grp from nc_moe_plan. x: the
+// step's rows. A row's bits do not depend on R or on the row beside it. grid (64, pairs or tiles), 256 threads
+template <int R>
+kernel void nc_moe_e1_rows(device const bfloat* x [[buffer(0)]], device const uint2* w [[buffer(1)]], device const uchar* s [[buffer(2)]],
+                           device const int* grp [[buffer(3)]], device bfloat* y [[buffer(4)]], constant NcMoeUp& a [[buffer(5)]],
+                           device const int* perm [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
+                           uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  constexpr int Z = R == 1 ? 4 : 2;  // blocks loaded before any is used
+  const int4 g = R == 1 ? int4(grp[tg.y], tg.y, 1, 0) : *(device const int4*)(grp + tg.y * 4);
+  const int n8 = tg.x * 8 + sg, nb = n8 >> 2, i8 = n8 & 3, fr = lane >> 2, c = lane & 3;
+  device const uint2* wr = w + (size_t)g.x * (4096 * 48) + nb * 1536 + i8 * 32 + lane;
+  device const uchar* sr = s + (size_t)g.x * (4096 * 24) + nb * 768 + fr * 8 + i8;
+  device const bfloat4* xr[R];
+  float acc[R];
+#pragma unroll
+  for (int r = 0; r < R; r++) {
+    const int p = g.y + min(r, g.z - 1);
+    xr[r] = (device const bfloat4*)(x + (size_t)((R == 1 ? p : perm[p]) / a.K) * 768) + c;
+    acc[r] = 0;
+  }
+  for (int k = 0; k < 12; k += Z) {
+    uint2 u[Z];
+    uchar2 sb[Z];
+    bfloat4 xv[Z][R][4];
+#pragma unroll
+    for (int z = 0; z < Z; z++) {
+      u[z] = wr[(k + z) * 128];
+      sb[z] = uchar2(sr[(k + z) * 64], sr[(k + z) * 64 + 4]);
+#pragma unroll
+      for (int r = 0; r < R; r++)
+        if (r < g.z)
+#pragma unroll
+          for (int v = 0; v < 4; v++) xv[z][r][v] = xr[r][(k + z) * 16 + v * 4];
+    }
+#pragma unroll
+    for (int z = 0; z < Z; z++) {
+      float4 d[4];
+      moe_dec(u[z].x, d[0], d[1]);
+      moe_dec(u[z].y, d[2], d[3]);
+      const float2 sc = moe_scale(sb[z].xyxy).xy;
+#pragma unroll
+      for (int r = 0; r < R; r++)
+        if (r < g.z) {
+          acc[r] = fma(sc.x, dot(d[0], float4(xv[z][r][0])) + dot(d[1], float4(xv[z][r][1])), acc[r]);
+          acc[r] = fma(sc.y, dot(d[2], float4(xv[z][r][2])) + dot(d[3], float4(xv[z][r][3])), acc[r]);
+        }
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < R; r++) {
+    if (r >= g.z) continue;
+    float v = acc[r] + quad_shuffle_xor(acc[r], 1);
+    v += quad_shuffle_xor(v, 2);
+    if (c == 0) y[(size_t)(g.y + r) * 4096 + n8 * 8 + fr] = moe_act(v, a.clamp);
+  }
+}
+#define NC_MOE_E1R(R) \
+  template [[host_name("nc_moe_e1_rows_" #R)]] kernel void nc_moe_e1_rows<R>(device const bfloat*, device const uint2*, device const uchar*, device const int*, device bfloat*, constant NcMoeUp&, device const int*, uint2, uint, uint);
+NC_MOE_E1R(1) NC_MOE_E1R(2)
+
+// Prompt chunks, and the experts of a decode step that have more rows: y [pair][4096] = act(W1 x) for a tile, as nc_moe_e2_tile. A lane decodes the 64
+// columns of output n of block nb
+template <int BM>
+inline void moe_e1_tile(device bfloat* x, device const uint4* w, device const uchar* s, int4 g, device bfloat* y,
+                        threadgroup bfloat* W, int nb, uint n, float clamp) {
+  using namespace mpp::tensor_ops;
+  using T2 = dextents<int32_t, 2>;
+  device const uint4* we = w + (size_t)g.x * (4096 * 24) + nb * 768 + n * 2;
+  device const uchar* se = s + (size_t)g.x * (4096 * 24) + nb * 768 + n % 8 * 8 + n / 8;
+  tensor<device bfloat, T2, tensor_inline> tx(x + (size_t)g.y * 768, T2(768, g.z));
+  tensor<threadgroup bfloat, T2, tensor_inline> tw(W, T2(64, 32));
+  constexpr auto desc = matmul2d_descriptor(BM, 32, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroup> op;
+  auto x0 = tx.slice(0, 0);
+  auto d = op.template get_destination_cooperative_tensor<decltype(x0), decltype(tw), float>();
+#pragma unroll
+  for (ushort i = 0; i < BM; i++) d[i] = 0;
+  for (int k = 0; k < 12; k++) {
+    const uint4 u[2] = {we[k * 64], we[k * 64 + 1]};
+    const float sc[2] = {moe_scale(uchar4(se[k * 64])).x, moe_scale(uchar4(se[k * 64 + 4])).x};
+    threadgroup bfloat4* o = (threadgroup bfloat4*)(W + n * 64);
+#pragma unroll
+    for (int j = 0; j < 8; j++) {  // groups 2 j and 2 j + 1 as stored: c = j / 2, v = j % 2 * 2 and the next
+      const int c = j / 2, b = j % 2;
+      float4 lo, hi;
+      moe_dec(u[j / 4][j % 4], lo, hi);
+      o[b * 8 + c] = bfloat4(lo * sc[b]);
+      o[b * 8 + 4 + c] = bfloat4(hi * sc[b]);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    auto xk = tx.slice(k * 64, 0);
+    op.run(xk, tw, d);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+  }
+#pragma unroll
+  for (ushort i = 0; i < BM; i++) {
+    if (!d.is_valid_element(i)) continue;
+    const auto ix = d.get_multidimensional_index(i);
+    if (int(ix[1]) < g.z) y[(size_t)(g.y + int(ix[1])) * 4096 + nb * 32 + int(ix[0])] = moe_act(d[i], clamp);
+  }
+}
+// up to 16 rows, as moe_e2_regs
+inline void moe_e1_regs(device const bfloat* x, device const uint2* w, device const uchar4* s, int4 g, device bfloat* y, int nb, uint lane, float clamp) {
+  const MmaLane at(lane);
+  device const uint2* wr = w + (size_t)g.x * (4096 * 48) + nb * 1536 + at.fr * 4 + at.c;
+  device const uchar4* sr = s + (size_t)g.x * (4096 * 6) + nb * 192 + at.fr * 2;
+  device const bfloat4* xr = (device const bfloat4*)(x + (size_t)g.y * 768) + at.c;
+  float d[16];
+#pragma unroll
+  for (int i = 0; i < 16; i++) d[i] = 0;
+  for (int k = 0; k < 12; k += 2) {  // two blocks loaded before either is used
+    uint2 u[2][4];
+    uchar4 sb[2][2];
+    bfloat4 xv[2][2][4];
+#pragma unroll
+    for (int z = 0; z < 2; z++) {
+#pragma unroll
+      for (int i = 0; i < 4; i++) u[z][i] = wr[(k + z) * 128 + i * 32];
+#pragma unroll
+      for (int j = 0; j < 2; j++) {
+        sb[z][j] = sr[(k + z) * 16 + j];
+#pragma unroll
+        for (int v = 0; v < 4; v++) xv[z][j][v] = xr[(size_t)min(at.fr + 8 * j, g.z - 1) * 192 + (k + z) * 16 + v * 4];
+      }
+    }
+#pragma unroll
+    for (int z = 0; z < 2; z++) {
+      const float4 sc[2] = {moe_scale(sb[z][0]), moe_scale(sb[z][1])};
+#pragma unroll
+      for (int v = 0; v < 4; v++) {
+        bfloat4 b[4];
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+          const ushort q = as_type<ushort2>(u[z][i][v >> 1])[v & 1];
+          const ushort4 t = ushort4(q, q >> 4, q >> 8, q >> 12);
+          b[i] = bfloat4(float4(as_type<half4>(((t & ushort4(7)) << 9) | ((t & ushort4(8)) << 12))) * sc[v / 2][i]);
+        }
+        const bfloat4 a[2] = {xv[z][0][v], xv[z][1][v]};
+        mma(a, b, d);
+      }
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < 16; i++) {
+    const int r = at.row(i);
+    if (r < g.z) y[(size_t)(g.y + r) * 4096 + nb * 32 + at.out(i)] = moe_act(d[i], clamp);
+  }
+}
+// grid (4096 / 128, tiles), 128 threads
+kernel void nc_moe_e1_tile(device bfloat* x [[buffer(0)]], device const uint4* w [[buffer(1)]], device const uchar* s [[buffer(2)]],
+                           device const int4* grp [[buffer(3)]], device bfloat* y [[buffer(4)]], constant NcMoeUp& a [[buffer(5)]],
+                           uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                           uint n [[thread_index_in_simdgroup]]) {
+  threadgroup bfloat W[4][32 * 64];
+  const int4 g = grp[tg.y];
+  const int nb = tg.x * 4 + sg;
+  if (g.z <= 16) moe_e1_regs(x, (device const uint2*)w, (device const uchar4*)s, g, y, nb, n, a.clamp);
+  else if (g.z <= 32) moe_e1_tile<32>(x, w, s, g, y, W[sg], nb, n, a.clamp);
+  else moe_e1_tile<64>(x, w, s, g, y, W[sg], nb, n, a.clamp);
 }

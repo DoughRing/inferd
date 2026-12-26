@@ -23,6 +23,9 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 - **NemoChonk-Nano on the Mac, `NC_MOE_LAYOUT=1` (opt-in): the experts' second matrix is stored by column**, so a decode step reads only
   the columns whose activation is not zero, about one in ten (same values, no extra memory). 4 / 16 / 64 / 128 agents 176 / 287 / 640 /
   825 -> 184 / 306 / 697 / 867 tok/s, prompts +2%. Decode steps sum in another order, so not the same bits.
+- **`NC_MOE_LAYOUT=2` (opt-in): the experts' first matrix in blocks as well**, 32 outputs x 64 columns, read once for a decode step's
+  rows that share an expert and once for up to 64 rows of a prompt. 4 / 16 / 64 / 128 agents 176 / 287 / 640 / 825 -> 198 / 338 / 830 /
+  958 tok/s, prompts +3% (chunks of more than 256 rows keep their bits, decode steps do not).
 
 ### Changed
 - **NemoChonk with the MTP head: the drafter computes a row only as far as it is used** (Mac): rows that give no draft, all of a prompt's but
