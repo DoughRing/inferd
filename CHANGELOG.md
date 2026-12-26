@@ -29,6 +29,8 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 - **NemoChonk-Nano on the Mac, `NC_ATT_CHUNK=1` (opt-in): the 2,048 keys that a row attends to are spread over the GPU's cores** in
   chunks of 128, on the tensor units, instead of going through four threadgroups one after the other. One stream 60 -> 68 tok/s,
   prompts +7%. Another order of sums, so not the same bits.
+- **NemoChonk on the Mac, `NC_IX_MMA=1` (opt-in): the indexer scores a prompt's rows on the tensor units.** Prompts of 8k / 32k tokens
+  3,627 / 3,229 -> 3,727 / 3,713 tok/s, more the longer the context. Another order of sums, so not the same bits.
 
 ### Changed
 - **NemoChonk with the MTP head: the drafter computes a row only as far as it is used** (Mac): rows that give no draft, all of a prompt's but

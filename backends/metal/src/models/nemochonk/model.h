@@ -697,6 +697,21 @@ struct Model {
       e.groups(MTLSizeMake(4, n, 1), MTLSizeMake(256, 1, 1));
     }
   }
+  // NC_IX_MMA: the indexer scores each sequence of 16 rows or more (a prompt chunk) by itself on the tensor units, the rows
+  // between two of them together as before. ix_parts: those parts of a step, empty if it has no such sequence
+  const bool ix_mma = g.nax && knob::on(KN::NC_IX_MMA);
+  struct IxPart { int r0, n, keys; bool mma; };
+  std::vector<IxPart> ix_parts;
+  void ix_scores(Enc& e, const Layer& y, NcIx a, const IxPart& p) {
+    static const char* const nm[3][3] = {{"nc_ix_score", "nc_ix_score_b16", "nc_ix_score_q8"}, {"nc_ix_score_t", "nc_ix_score_t_b16", "nc_ix_score_t_q8"},
+                                         {"nc_ix_score_mma", "nc_ix_score_mma_b16", "nc_ix_score_mma_q8"}};
+    const bool tile = ix_tile && p.n > 1;  // NC_IX_TILE: each key read once per 16 rows (same per-(row, key) code)
+    a.T = p.n;
+    e.k(nm[p.mma ? 2 : tile ? 1 : 0][ixq]).buf(0, BufRef(ixqo, (size_t)p.r0 * a.ldq * 2)).buf(1, BufRef(ixkwo, (size_t)p.r0 * a.ldk * 2))
+        .buf(2, ixk[y.aidx]).buf(3, BufRef(ixsc, (size_t)p.r0 * a.ctx * 4)).args(4, a).buf(5, BufRef(rtab, (size_t)p.r0 * 16)).buf(6, ixs[y.aidx]).args(7, p.keys);
+    if (p.mma) e.groups(MTLSizeMake((p.keys + 127) / 128, (p.n + 15) / 16, 1), MTLSizeMake(128, 1, 1));
+    else e.groups(MTLSizeMake((p.keys + 7) / 8, tile ? (p.n + 15) / 16 : p.n, 1), MTLSizeMake(256, 1, 1));
+  }
   // maxn: the most keys a row of the step has (its position + 1). Only the first Tq rows attend, the others leave their keys
   void attn(Enc& e, const Layer& y, int T, int maxn, int Tq = INT_MAX) {
     const int N = y.np, Dh = cfg.Dh;
@@ -728,15 +743,8 @@ struct Model {
       if (far) {
         e.par();
         lin(e, ixln, y.ixq, ixqo, T, cfg.ixH * 128, cfg.D, false, 0, &y.qixq);
-        if (ix_tile && T > 1) {  // NC_IX_TILE: each key read once per 16 rows (same per-(row, key) code)
-          e.k(ixq == 0 ? "nc_ix_score_t" : ixq == 1 ? "nc_ix_score_t_b16" : "nc_ix_score_t_q8").buf(0, ixqo).buf(1, ixkwo)
-              .buf(2, ixk[y.aidx]).buf(3, ixsc).args(4, ix).buf(5, rtab).buf(6, ixs[y.aidx]);
-          e.groups(MTLSizeMake((maxn + 7) / 8, (T + 15) / 16, 1), MTLSizeMake(256, 1, 1));
-        } else {
-          e.k(ixq == 0 ? "nc_ix_score" : ixq == 1 ? "nc_ix_score_b16" : "nc_ix_score_q8").buf(0, ixqo).buf(1, ixkwo)
-              .buf(2, ixk[y.aidx]).buf(3, ixsc).args(4, ix).buf(5, rtab).buf(6, ixs[y.aidx]);
-          e.groups(MTLSizeMake((maxn + 7) / 8, T, 1), MTLSizeMake(256, 1, 1));
-        }
+        if (ix_parts.empty()) ix_scores(e, y, ix, {0, T, maxn, false});
+        for (const IxPart& p : ix_parts) ix_scores(e, y, ix, p);
         NcSel sl{T, cfg.topk, max_ctx};
         e.k(ix_radix ? "nc_ix_topk_radix" : "nc_ix_topk").buf(0, ixsc).buf(1, ixidx).buf(2, ixcnt).args(3, sl).buf(4, rtab);
         e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(1024, 1, 1));
@@ -1056,6 +1064,18 @@ struct Model {
   // Returns the GPU time in seconds.
   // emb / eix (images): eix[i] >= 0 makes row i take row eix[i] of emb (bf16 [rows][D]) instead of its token's embedding
   struct Seq { int slot, pos0, n; const int* tok; int out = 1; const uint16_t* emb = nullptr; const int* eix = nullptr; };
+  void ix_split(const std::vector<Seq>& seqs) {
+    ix_parts.clear();
+    if (!ix_mma || std::none_of(seqs.begin(), seqs.end(), [](const Seq& q) { return q.n >= 16; })) return;
+    int r = 0;
+    for (const Seq& q : seqs) {
+      const bool mma = q.n >= 16;
+      if (mma || ix_parts.empty() || ix_parts.back().mma) ix_parts.push_back({r, 0, 0, mma});
+      ix_parts.back().n += q.n;
+      ix_parts.back().keys = std::max(ix_parts.back().keys, q.pos0 + q.n);
+      r += q.n;
+    }
+  }
   double step(const std::vector<Seq>& seqs) {
     int T = 0, n_out = 0, maxn = 0;
     if (tape_on) {
@@ -1084,6 +1104,7 @@ struct Model {
     }
     n_out = (int)orow.size();
     short_seqs = (int)(std::find_if(seqs.begin(), seqs.end(), [](const Seq& q) { return q.n > kStepRows; }) - seqs.begin());
+    ix_split(seqs);
     const int S = (int)seqs.size();
     moe_tg = 0;
     for (const Seq& q : seqs) { if (q.n > kGroupRows) break; moe_tg += q.n; }
@@ -1341,6 +1362,7 @@ struct Model {
     memcpy(otab.contents, ord.data(), n * 4);
     for (int i = 0; i < n; i++) ((int*)toks.contents)[i] = tok[i] >= cfg.V ? 10 : tok[i];  // image rows: the [IMG] embedding
     moe_tg = no <= kGroupRows ? no : 0;
+    ix_parts.clear();
     double t = 0;
     @autoreleasepool {
       id<MTLCommandBuffer> cb = [g.queue commandBuffer];

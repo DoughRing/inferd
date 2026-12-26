@@ -148,3 +148,47 @@ kernel void nc_att_join(device const float* part [[buffer(0)]], device bfloat* Y
   }
   *(device bfloat4*)(Y + ((size_t)t * 16 + h) * 256 + d) = bfloat4(o / L);
 }
+
+// ---- the indexer's scores for the rows of a prompt chunk (NC_IX_MMA): score = sum_h w_h relu(q_h . k) as nc_ix_score, 16 rows
+// against 32 keys a simdgroup, a head a matmul2d that reads both straight from memory. All rows are one sequence's: its keys
+// are read once for 16 of them. fp32 sums in another order. grid (ceil(keys / 128), ceil(rows / 16)), 128 threads
+template <typename KT>
+kernel void nc_ix_score_mma(device bfloat* Q [[buffer(0)]], device const bfloat* KW [[buffer(1)]], device KT* K [[buffer(2)]],
+                            device float* Sc [[buffer(3)]], constant NcIx& a [[buffer(4)]], device const int4* rt [[buffer(5)]],
+                            device const float* KS [[buffer(6)]], constant int& keys [[buffer(7)]], uint2 tg [[threadgroup_position_in_grid]],
+                            uint sg [[simdgroup_index_in_threadgroup]]) {
+  using namespace mpp::tensor_ops;
+  using T2 = dextents<int32_t, 2>;
+  using Rows = tensor<device bfloat, T2, tensor_inline>;
+  constexpr auto desc = matmul2d_descriptor(16, 32, 128, false, true, false);
+  matmul2d<desc, execution_simdgroup> op;
+  const int t0 = tg.y * 16, s0 = (tg.x * 4 + sg) * 32;
+  if (s0 >= keys) return;
+  const size_t base = (size_t)rt[0].x * a.ctx + s0;
+  const array<int32_t, 2> stride = {1, a.ldq};
+  tensor<device KT, T2, tensor_inline> k(K + base * 128, T2(128, min(32, keys - s0)));  // matmul2d keeps to the keys there are
+  Rows q0(Q, T2(128, 16), stride);
+  auto d = op.template get_destination_cooperative_tensor<decltype(q0), decltype(k), float>();
+  float v[16];
+#pragma unroll
+  for (ushort i = 0; i < 16; i++) v[i] = 0;
+  for (int h = 0; h < a.nh; h++) {
+    Rows q(Q + (size_t)t0 * a.ldq + h * 128, T2(128, min(16, a.T - t0)), stride);
+    op.run(q, k, d);
+#pragma unroll
+    for (ushort i = 0; i < 16; i++) {
+      const int t = min(t0 + int(d.get_multidimensional_index(i)[1]), a.T - 1);
+      v[i] = fma(float(KW[(size_t)t * a.ldk + 128 + h]) * a.wscale, max(d[i], 0.f), v[i]);
+    }
+  }
+#pragma unroll
+  for (ushort i = 0; i < 16; i++) {
+    const auto ix = d.get_multidimensional_index(i);
+    const int t = t0 + int(ix[1]), s = s0 + int(ix[0]);
+    if (t >= a.T || s > rt[t].y) continue;
+    Sc[(size_t)t * a.ctx + s] = is_same_v<KT, int8_t> ? v[i] * KS[(size_t)rt[0].x * a.ctx + s] : v[i];
+  }
+}
+#define NC_IXM(N, KT) \
+  template [[host_name(N)]] kernel void nc_ix_score_mma<KT>(device bfloat*, device const bfloat*, device KT*, device float*, constant NcIx&, device const int4*, device const float*, constant int&, uint2, uint);
+NC_IXM("nc_ix_score_mma", float) NC_IXM("nc_ix_score_mma_b16", bfloat) NC_IXM("nc_ix_score_mma_q8", int8_t)
