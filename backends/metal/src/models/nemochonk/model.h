@@ -623,6 +623,12 @@ struct Model {
   const bool gdp_step = knob::on(KN::NC_GDP_STEP);
   static constexpr int kStepRows = 8;
   int short_seqs = 0;  // how many those are; set per step
+  // NC_GDP_SUM4: the threadgroups that share a head's 64 value rows in the prompt scan with four running sums, 0 = off
+  const int gdp_sum4 = [] {
+    const int v = knob::i(KN::NC_GDP_SUM4);
+    if (v == 3) { fprintf(stderr, "nemochonk: NC_GDP_SUM4=3: want 1, 2 or 4\n"); exit(1); }
+    return v;
+  }();
   void gdp(Enc& e, const Layer& y, int T, int S) {
     const int C = cfg.convC(), N = y.np, H = cfg.gH, Sh = gdp_step ? short_seqs : 0;
     lin(e, xn, y.Wp, P, T, N, cfg.D, false, 0, &y.qWp);
@@ -650,7 +656,11 @@ struct Model {
     e.threads(MTLSizeMake(C, S, 1), MTLSizeMake(256, 1, 1));
     e.k("nc_gdp_prep").buf(0, CV).buf(1, P).buf(2, y.alog).buf(3, y.dtb).buf(4, Qn).buf(5, Kn).buf(6, Bt).buf(7, G).args(8, a);
     e.groups(MTLSizeMake(T, H, 1), MTLSizeMake(128, 1, 1));
-    if (gdp_chunk && !tape_on && T >= 32 && cfg.NH == 3 && cfg.dk == 128 && cfg.dv == 64) {  // NC_GDP_CHUNK: a reorder
+    if (gdp_sum4 && !tape_on && T >= 32 && cfg.NH == 3 && cfg.dk == 128 && cfg.dv == 64) {  // NC_GDP_SUM4: a reorder
+      e.k(gdp_sum4 == 1 ? "nc_gdp_scan_sum4_1" : gdp_sum4 == 2 ? "nc_gdp_scan_sum4_2" : "nc_gdp_scan_sum4_4")
+          .buf(0, CV).buf(1, Qn).buf(2, Kn).buf(3, Bt).buf(4, G).buf(5, sst[y.gidx]).buf(6, O).args(7, a).buf(8, stab);
+      e.groups(MTLSizeMake(H, S, gdp_sum4), MTLSizeMake(256 / gdp_sum4, 1, 1));
+    } else if (gdp_chunk && !tape_on && T >= 32 && cfg.NH == 3 && cfg.dk == 128 && cfg.dv == 64) {  // NC_GDP_CHUNK: a reorder
       const int tc = gdp_chunk / 10, rs = gdp_chunk % 10;
       char nm[48];
       snprintf(nm, sizeof nm, "nc_gdpc_prep_%d", tc);

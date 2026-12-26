@@ -31,6 +31,9 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   prompts +7%. Another order of sums, so not the same bits.
 - **NemoChonk on the Mac, `NC_IX_MMA=1` (opt-in): the indexer scores a prompt's rows on the tensor units.** Prompts of 8k / 32k tokens
   3,627 / 3,229 -> 3,727 / 3,713 tok/s, more the longer the context. Another order of sums, so not the same bits.
+- **NemoChonk on the Mac, `NC_GDP_SUM4=2` (opt-in): a faster gated-delta scan for prompts**: four running sums a dot product, and the
+  next tokens loaded while the current ones are computed. Prompts of 8k / 32k tokens 3,627 / 3,229 -> 4,198 / 3,707 tok/s. Another
+  order of sums, so not the same bits.
 
 ### Changed
 - **NemoChonk with the MTP head: the drafter computes a row only as far as it is used** (Mac): rows that give no draft, all of a prompt's but

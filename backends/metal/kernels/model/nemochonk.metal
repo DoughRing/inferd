@@ -369,6 +369,93 @@ kernel void nc_gdp_step(device const bfloat* P [[buffer(0)]], device float* cst 
   }
 }
 
+// ---- GDP scan for prompt chunks (NC_GDP_SUM4): nc_gdp_scan_blk's recurrence with every dot product as four running sums, not
+// one chain of 32 dependent additions a thread, and with the inputs of the next TB tokens on their way into registers while
+// a block is computed. The chain over tokens is serial: what counts is the time of one token. The 64 value rows of a head
+// are shared by RS threadgroups. The same fp32 sums in another order. NH = 3, dk = 128, dv = 64.
+// grid (H, S, RS), 256 / RS threads: thread = (value row, quarter of the 128 key columns)
+template <int RS>
+kernel void nc_gdp_scan_sum4(device const float* CV [[buffer(0)]], device const float* Q [[buffer(1)]], device const float* Kn [[buffer(2)]],
+                             device const float* B [[buffer(3)]], device const float* G [[buffer(4)]], device float* state [[buffer(5)]],
+                             device float* O [[buffer(6)]], constant NcGdp& a [[buffer(7)]], device const int4* sq [[buffer(8)]],
+                             uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+  constexpr int TB = 8, NH = 3, dk = 128, dv = 64, R = dv / RS, NT = R * 4, KW = (NH + 1) * dk / 4;
+  constexpr int LK = (TB * KW + NT - 1) / NT, LV = (TB * NH * R + NT - 1) / NT;  // loads a thread: keys and queries, values
+  threadgroup float4 tk[TB * KW];  // [token][k0 k1 k2 q][32]
+  threadgroup float tv[TB * NH * R];
+  threadgroup float4 tb[TB];  // beta [3], decay
+  const int h = tg.x, il = tid / 4, c = tid % 4, i = tg.z * R + il, H = a.H;
+  const int C = H * dk + H * NH * dk + H * NH * dv;
+  const int4 q = sq[tg.y];
+  device float4* st = (device float4*)(state + (((size_t)q.z * H + h) * dv + i) * dk + c * 32);
+  float4 S[8], lk[LK], lb = 0;
+  float lv[LV];
+#pragma unroll
+  for (int j = 0; j < 8; j++) S[j] = st[j];
+#pragma unroll
+  for (int j = 0; j < LK; j++) lk[j] = 0;
+#pragma unroll
+  for (int j = 0; j < LV; j++) lv[j] = 0;
+  const int blocks = (q.y + TB - 1) / TB;
+  for (int b = -1; b < blocks; b++) {
+    const int t1 = q.x + (b + 1) * TB, n1 = min(TB, q.y - (b + 1) * TB);  // the next block
+#pragma unroll
+    for (int j = 0; j < LK; j++) {
+      const int u = tid + j * NT, tt = u / KW, r = u % KW;
+      if (u < TB * KW && tt < n1) {
+        const size_t row = (size_t)(t1 + tt) * H + h;
+        lk[j] = *(device const float4*)(r < NH * dk / 4 ? Kn + row * NH * dk + r * 4 : Q + row * dk + (r - NH * dk / 4) * 4);
+      }
+    }
+#pragma unroll
+    for (int j = 0; j < LV; j++) {
+      const int u = tid + j * NT, tt = u / (NH * R), r = u % (NH * R);
+      if (u < TB * NH * R && tt < n1) lv[j] = CV[(size_t)(t1 + tt) * C + H * dk + H * NH * dk + (h * NH + r / R) * dv + tg.z * R + r % R];
+    }
+    if ((int)tid < n1) { const size_t row = (size_t)(t1 + tid) * H + h; lb = float4(B[row * NH], B[row * NH + 1], B[row * NH + 2], G[row]); }
+    if (b >= 0) {
+      const int t0 = q.x + b * TB, nb = min(TB, q.y - b * TB);
+      for (int tt = 0; tt < nb; tt++) {
+        const float4 be = tb[tt];
+        threadgroup const float4* k = tk + tt * KW + c * 8;
+#pragma unroll
+        for (int j = 0; j < 8; j++) S[j] *= be.w;
+#pragma unroll
+        for (int u = 0; u < NH; u++) {
+          float4 kk[8], s4 = 0;
+#pragma unroll
+          for (int j = 0; j < 8; j++) { kk[j] = k[u * dk / 4 + j]; s4 = fma(S[j], kk[j], s4); }
+          float kv = s4.x + s4.y + s4.z + s4.w;
+          kv += quad_shuffle_xor(kv, 1);
+          kv += quad_shuffle_xor(kv, 2);
+          const float delta = (tv[(tt * NH + u) * R + il] - kv) * be[u];
+#pragma unroll
+          for (int j = 0; j < 8; j++) S[j] = fma(delta, kk[j], S[j]);
+        }
+        float4 s4 = 0;
+#pragma unroll
+        for (int j = 0; j < 8; j++) s4 = fma(S[j], k[NH * dk / 4 + j], s4);
+        float o = s4.x + s4.y + s4.z + s4.w;
+        o += quad_shuffle_xor(o, 1);
+        o += quad_shuffle_xor(o, 2);
+        if (c == 0) O[((size_t)(t0 + tt) * H + h) * dv + i] = o;
+      }
+    }
+    if (n1 <= 0) break;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+    for (int j = 0; j < LK; j++) { const int u = tid + j * NT; if (u < TB * KW) tk[u] = lk[j]; }
+#pragma unroll
+    for (int j = 0; j < LV; j++) { const int u = tid + j * NT; if (u < TB * NH * R) tv[u] = lv[j]; }
+    if ((int)tid < n1) tb[tid] = float4(lb.xyz, precise::exp(lb.w));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+#pragma unroll
+  for (int j = 0; j < 8; j++) st[j] = S[j];
+}
+#define NC_GDPS4(RS) template [[host_name("nc_gdp_scan_sum4_" #RS)]] kernel void nc_gdp_scan_sum4<RS>(device const float*, device const float*, device const float*, device const float*, device const float*, device float*, device float*, constant NcGdp&, device const int4*, uint3, uint);
+NC_GDPS4(1) NC_GDPS4(2) NC_GDPS4(4)
+
 // ---- GDP scan, chunked (NC_GDP_CHUNK, lane pf082m, 21 Dec): the same recurrence in the WY / chunked form of the gated
 // delta rule (Yang et al., "Gated Delta Networks"), for prefill steps without a tape. A REORDER (different fp32 sums than
 // nc_gdp_scan), so it is gated by D16, never assumed same-bits. Sub-tokens r = 3 t + u (the NH = 3 Householder steps of a
