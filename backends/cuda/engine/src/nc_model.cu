@@ -2070,7 +2070,7 @@ double Model::draft(int slot, const int* tok, const bf16* H, int pos0, int n) {
   return draft(rows, H, {n - 1});
 }
 // a drafter pass over rows of several sequences (row i: slot, cache position, input token; hidden H[i]); logits for the
-// rows in `outs` go to draft_logits() rows 0.. in that order, their output hiddens stay in mh at their row (Mac 4c87db7)
+// rows in `outs` go to h_dlog rows 0.. in that order (draft_pick reads them), their output hiddens stay in mh at their row (Mac 4c87db7)
 double Model::draft(const std::vector<DRow>& rows, const bf16* H, const std::vector<int>& outs) {
   const int D = cfg.D, n = (int)rows.size(), no = (int)outs.size();
   if (n > max_tokens || no > max_out) DIE("nemochonk: draft pass too large (%d rows, %d outputs)", n, no);

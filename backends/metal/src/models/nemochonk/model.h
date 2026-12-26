@@ -37,6 +37,7 @@
 #include <string>
 #include <thread>
 #include "../../core/config.h"  // the knob registry (NC_*: knob::, as knob_lint requires)
+#include "../../core/fast_pick.h"
 #include <unistd.h>
 #include <vector>
 #include "../../backend/metal/gpu.h"
@@ -1348,7 +1349,45 @@ struct Model {
     const size_t T = max_tokens, D = cfg.D;
     mcat = bufb(T * 2 * D * 2); mres = bufb(T * D * 4); dlog = bufb((size_t)n_slots * cfg.V * 4);
     mhin = bufb(T * D * 2);
+    if (hc_on) hc_build();
     fprintf(stderr, "nemochonk: MTP head loaded (%.1f GiB of weights in all)\n", weight_bytes / 1073741824.0);
+  }
+  // NC_DRAFT_HEAD=1: the drafts of a pass picked by a copy of the head with one bit a weight and the real rows of its best
+  // candidates (kernels/model/nc_head.metal). It needs D = 3072 (Nano)
+  const bool hc_on = knob::on(KN::NC_DRAFT_HEAD) && cfg.D == 3072 && cfg.V % (32 * kHcGroups) == 0;
+  static constexpr int kHcGroups = 256, kHcWords = 96;
+  id<MTLBuffer> hc_code, hc_scale, hc_q, hc_id, hc_sc, hc_tok, hc_prob;
+  void hc_build() {
+    hc_code = bufb((size_t)cfg.V * kHcWords * 4); hc_scale = bufb((size_t)cfg.V * 4);
+    hc_q = bufb((size_t)n_slots * (3 * kHcWords + 1) * 4);
+    hc_id = bufb((size_t)n_slots * kHcGroups * 4 * 4); hc_sc = bufb((size_t)n_slots * kHcGroups * 4 * 4);
+    hc_tok = bufb((size_t)n_slots * 4); hc_prob = bufb((size_t)n_slots * 4);
+    @autoreleasepool {
+      id<MTLBuffer> mean = [g.dev newBufferWithLength:(size_t)cfg.D * 4 options:MTLResourceStorageModeShared];
+      id<MTLCommandBuffer> cb = [g.queue commandBuffer];
+      Enc e(g, cb);
+      e.k("nc_hc_mean").buf(0, head).buf(1, mean).args(2, cfg.V);
+      e.threads(MTLSizeMake(cfg.D, 1, 1), MTLSizeMake(32, 1, 1));
+      e.k("nc_hc_build").buf(0, head).buf(1, mean).buf(2, hc_code).buf(3, hc_scale);
+      e.groups(MTLSizeMake(cfg.V, 1, 1), MTLSizeMake(96, 1, 1));
+      e.end();
+      [cb commit];
+      [cb waitUntilCompleted];
+      if (cb.error) { fprintf(stderr, "nemochonk: GPU error (draft head): %s\n", cb.error.localizedDescription.UTF8String); exit(1); }
+    }
+    weight_bytes += (size_t)cfg.V * (kHcWords + 1) * 4;
+  }
+  // the drafts for the m hiddens in fout -> hc_tok, hc_prob
+  void hc_pick(Enc& e, int m) {
+    struct { int n, V, D, keep, blocks, blk; } a{m, cfg.V, cfg.D, m <= 8 ? 4 : 1, cfg.V / 32 / kHcGroups, (int)blks.count((__bridge const void*)head)};
+    const int nq = m <= 1 ? 1 : m <= 2 ? 2 : m <= 4 ? 4 : 8, C = kHcGroups * a.keep;
+    e.k("nc_hc_query").buf(0, fout).buf(1, hc_q);
+    e.groups(MTLSizeMake(m, 1, 1), MTLSizeMake(96, 1, 1));
+    e.k(nq == 1 ? "nc_hc_score_1" : nq == 2 ? "nc_hc_score_2" : nq == 4 ? "nc_hc_score_4" : "nc_hc_score_8").buf(0, hc_code).buf(1, hc_scale)
+        .buf(2, hc_q).buf(3, fout).buf(4, head).buf(5, hc_id).buf(6, hc_sc).args(7, a);
+    e.groups(MTLSizeMake(kHcGroups, (m + nq - 1) / nq, 1), MTLSizeMake(64, 1, 1));
+    e.k("nc_hc_pick").buf(0, hc_sc).buf(1, hc_id).buf(2, hc_tok).buf(3, hc_prob).args(4, C);
+    e.groups(MTLSizeMake(m, 1, 1), MTLSizeMake(256, 1, 1));
   }
   // One drafter pass over n rows of the sequence in `slot`: row i pairs the hidden H[i] (bf16 [n][D]: the target's
   // final-norm output at position pos0 + i, or the drafter's own output for depth > 1) with tok[i] (the token at
@@ -1422,7 +1461,8 @@ struct Model {
       e.threads(MTLSizeMake(n * D, 1, 1), MTLSizeMake(256, 1, 1));
       e.k("nc_rms_f").buf(0, mres).buf(1, mtp_nf).buf(2, fout).args(3, rf).buf(4, toks);
       e.groups(MTLSizeMake(n, 1, 1), MTLSizeMake(256, 1, 1));
-      lin(e, fout, head, dlog, no, cfg.V, D, true);
+      if (hc_on) hc_pick(e, no);
+      else lin(e, fout, head, dlog, no, cfg.V, D, true);
       e.end();
       [cb commit];
       [cb waitUntilCompleted];
@@ -1431,7 +1471,12 @@ struct Model {
     }
     return t;
   }
-  const float* draft_logits() const { return (const float*)dlog.contents; }
+  // the last pass's draft for its j-th output row, and (prob) the drafter's probability for it: 100 us on the CPU, the draft alone 10
+  fpick::Pick draft_pick(int j, bool prob = false) const {
+    if (hc_on) return {((const int*)hc_tok.contents)[j], ((const float*)hc_prob.contents)[j]};
+    const float* l = (const float*)dlog.contents + (size_t)j * cfg.V;
+    return prob ? fpick::argmax_prob(l, cfg.V) : fpick::Pick{fpick::argmax_first(l, cfg.V), 1};
+  }
   // the target's final-norm rows of the last step (the drafter's hidden input)
   BufRef fin_rows(int r0) const { return BufRef(fin, (size_t)r0 * cfg.D * 2); }
   BufRef mtp_hidden(int i) const { return BufRef(fout, (size_t)i * cfg.D * 2); }  // of the last pass's i-th out

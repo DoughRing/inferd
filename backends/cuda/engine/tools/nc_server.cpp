@@ -371,10 +371,7 @@ int main(int argc, char** argv) {
               m.draft(rows, side ? m.mtp_hidden(src[0]) : m.gather_hidden(m.mh_buf(), src), outs);
             } else read_held(outs);
             std::vector<fpick::Pick> got(bi.size());
-            fpick::par_rows(bi.size(), [&](size_t i) {
-              const float* l = m.draft_logits() + i * V;
-              got[i] = policy.fixed ? fpick::Pick{fpick::argmax_first(l, V), 1} : fpick::argmax_prob(l, V);  // 10 us, or 100
-            });
+            fpick::par_rows(bi.size(), [&](size_t i) { got[i] = m.draft_pick((int)i, !policy.fixed); });
             for (size_t i = 0; i < bi.size(); i++) { d[bi[i]][j] = got[i].id; hrow[bi[i]] = (int)i; policy.add(bi[i], got[i].p); }
             policy.passed((int)bi.size(), (now() - t) * 1e3, j || even);
           }

@@ -51,6 +51,10 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   64 GPU cores, with `NC_DRAFT_SEQS=64`, 1 / 12 / 32 / 48 agents: 80 -> 91, 301 -> 347, 522 -> 586, 623 -> 689 tok/s.
   With the MTP head on, the drafter now also reads the rows of rounds in which too many requests decode to draft, 1,024 at a time, so drafts are as
   good as before when the load falls again.
+- **NemoChonk Nano: a one-bit output head for drafts** (`NC_DRAFT_HEAD=1`, Mac, off by default): most of an MTP pass was reading the 1.6 GB
+  output head. A copy with one bit a weight (101 MB) now finds the best candidates and the real rows score those; every token still comes from the
+  full head. A pass for 1 / 8 / 64 agents takes 2.3 -> 1.1, 3.6 -> 2.4, 18.4 -> 5.9 ms; with `NC_DRAFT_SEQS=64 NC_DRAFT_DEPTH=7`,
+  1 / 32 / 64 agents: 91 -> 103, 586 -> 638, 750 -> 824 tok/s.
 
 ### Changed
 - **NemoChonk with the MTP head: the drafter computes a row only as far as it is used** (Mac): rows that give no draft, all of a prompt's but

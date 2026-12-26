@@ -18,6 +18,9 @@
 #include "common.h"
 #include "json.h"
 #include "safetensors.h"
+#ifndef __CUDACC__  // for the host tools only (g++): it includes arm_neon.h
+#include "../../../metal/src/core/fast_pick.h"
+#endif
 
 namespace nc {
 
@@ -158,7 +161,13 @@ struct Model {
   const bf16* mh_buf() const { return fout; }  // the output hiddens of the last drafter pass's outs, in their order
   const bf16* mhin_buf() const { return mhin; }
   int tape_capacity() const { return tape_rows; }
-  const float* draft_logits() const { return h_dlog; }
+#ifndef __CUDACC__
+  // the last pass's draft for its j-th output row, and (prob) the drafter's probability for it
+  fpick::Pick draft_pick(int j, bool prob = false) const {
+    const float* l = h_dlog + (size_t)j * cfg.V;
+    return prob ? fpick::argmax_prob(l, cfg.V) : fpick::Pick{fpick::argmax_first(l, cfg.V), 1};
+  }
+#endif
   const bf16* fin_rows(int r0) const { return fin + (size_t)r0 * cfg.D; }
   const bf16* mtp_hidden(int i) const { return fout + (size_t)i * cfg.D; }  // of the last pass's i-th out
   void enable_spec(int rows);

@@ -190,13 +190,13 @@ int main(int argc, char** argv) {
         double gd = 0, gv = 0, gc = 0;
         const double ts0 = now(), us0 = unix_now();
         int d[4];
-        d[0] = argmax(m.draft_logits(), V);
+        d[0] = m.draft_pick(0).id;
         while ((int)out.size() < N) {
           int lastrow = 0;  // the row of mh holding the drafter's last output hidden
           for (int j = 1; j < K; j++) {
             gd += m.draft(0, &d[j - 1], m.mtp_hidden(lastrow), pos + j - 1, 1);
             lastrow = 0;
-            d[j] = argmax(m.draft_logits(), V);
+            d[j] = m.draft_pick(0).id;
           }
           int row[5] = {cur, d[0], d[1], d[2], d[3]};
           m.set_tape(true);
@@ -213,7 +213,7 @@ int main(int argc, char** argv) {
           // emitted this cycle: cur, then y[0..k-1] (= the accepted drafts); y[k] is the next cur
           std::vector<int> ys(y, y + k + 1);
           gd += m.draft(0, ys.data(), m.fin_rows(0), pos, k + 1);
-          d[0] = argmax(m.draft_logits(), V);
+          d[0] = m.draft_pick(0).id;
           cur = y[k];
           pos += k + 1;
         }
