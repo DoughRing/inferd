@@ -69,6 +69,13 @@ static void scans(const std::vector<float>& x, int len, int rep, std::vector<std
   const int best = ref_argmax(x.data(), len);
   check(fpick::argmax_first(x.data(), len) == best, "argmax_first", rep);
   check(fpick::scalar::argmax_first(x.data(), len) == best, "scalar::argmax_first", rep);
+  // the maximum's softmax probability, NaNs left out; 0 where the maximum is not finite (z is a NaN then, or nothing)
+  double z = 0;
+  for (int i = 0; i < len; i++) if (x[i] == x[i]) z += std::exp((double)x[i] - x[best]);
+  const float p1 = z >= 1 ? (float)(1 / z) : 0;
+  const fpick::Pick pv = fpick::argmax_prob(x.data(), len), ps = fpick::scalar::argmax_prob(x.data(), len);
+  check(pv.id == best && std::fabs(pv.p - p1) < 1e-3f, "argmax_prob", rep);
+  check(ps.id == best && std::fabs(ps.p - p1) < 1e-3f, "scalar::argmax_prob", rep);
   // the index must also be the same bits: +0 / -0 at the maximum are equal, the first one wins
   for (float lo : {x[best] == x[best] ? x[best] - 3 : 0.f, x[best], -INFINITY}) {
     a.clear();

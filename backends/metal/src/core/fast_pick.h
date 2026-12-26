@@ -1,5 +1,6 @@
 // Picking the next token from a row of logits without a scalar loop or a sort over the vocabulary (NEON), and rows side by side.
-// Each function returns what the loop it replaces returned (tools/fast_pick_test.cc), so replies and seeds don't change.
+// Each function returns what the loop it replaces returned (tools/fast_pick_test.cc), so replies and seeds don't change
+// (argmax_prob replaced none: it rates a drafter's guesses).
 // Without NEON (an x86 build, or FPICK_SCALAR=1 at compile time) the public functions are the scalar loops in fpick::scalar,
 // which are also compiled on every platform so tools/fast_pick_test.cc can check them against the NEON scans.
 #pragma once
@@ -19,6 +20,8 @@
 #include <vector>
 
 namespace fpick {
+
+struct Pick { int id; float p; };  // argmax_prob: a token and its softmax probability
 
 // The scalar versions: the loops the NEON scans replaced (argmax, at_least) and the same heap without the block skip.
 namespace scalar {
@@ -47,6 +50,12 @@ inline void top_k(const float* x, int n, int k, std::vector<std::pair<float, int
 inline void at_least(const float* x, int n, float lo, std::vector<std::pair<float, int>>& c) {
   c.clear();
   for (int i = 0; i < n; i++) if (x[i] >= lo) c.push_back({x[i], i});
+}
+inline Pick argmax_prob(const float* x, int n) {
+  const int id = argmax_first(x, n);
+  float sum = 0;
+  for (int i = 0; i < n; i++) if (x[i] == x[i]) sum += std::exp(x[i] - x[id]);
+  return {id, sum >= 1 ? 1 / sum : 0};  // 0 also where x[id] is not finite: the sum is a NaN then
 }
 }  // namespace scalar
 
@@ -100,6 +109,29 @@ inline int argmax_first(const float* x, int n) {
   return 0;
 }
 
+// argmax_first and that value's softmax probability, to about 1e-3: how sure a drafter is of its token. A NaN counts as nothing.
+inline Pick argmax_prob(const float* x, int n) {
+  const int id = argmax_first(x, n);
+  const float32x4_t mx = vdupq_n_f32(x[id]);
+  // exp(v) for v <= 0: 2^(v / ln 2), the fraction by a polynomial; below 2^-64 it counts as nothing. FMAX hands a NaN on
+  const auto ex = [](float32x4_t v) {
+    const float32x4_t t = vmaxq_f32(vmulq_n_f32(v, 1.44269504f), vdupq_n_f32(-64.f)), fl = vrndmq_f32(t), f = vsubq_f32(t, fl);
+    float32x4_t q = vfmaq_f32(vdupq_n_f32(0.0558f), vdupq_n_f32(0.0096f), f);
+    q = vfmaq_f32(vdupq_n_f32(0.24015f), q, f);
+    q = vfmaq_f32(vdupq_n_f32(0.69315f), q, f);
+    q = vfmaq_f32(vdupq_n_f32(1.f), q, f);
+    return vreinterpretq_f32_s32(vaddq_s32(vreinterpretq_s32_f32(q), vshlq_n_s32(vcvtq_s32_f32(fl), 23)));
+  };
+  float32x4_t s[4] = {vdupq_n_f32(0), vdupq_n_f32(0), vdupq_n_f32(0), vdupq_n_f32(0)};
+  int i = 0;
+  for (; i + 16 <= n; i += 16)
+    for (int j = 0; j < 4; j++) s[j] = vaddq_f32(s[j], ex(vsubq_f32(vld1q_f32(x + i + 4 * j), mx)));
+  float sum = vaddvq_f32(vaddq_f32(vaddq_f32(s[0], s[1]), vaddq_f32(s[2], s[3])));
+  if (sum != sum) return scalar::argmax_prob(x, n);  // a NaN in the row, or a maximum that is not finite
+  for (; i < n; i++) if (x[i] == x[i]) sum += std::exp(x[i] - x[id]);
+  return {id, sum >= 1 ? 1 / sum : 0};
+}
+
 // The k largest values as (value, index), descending, ties by lower index; NaN counts as -inf. A min-heap of the best k
 // so far: once it has warmed up, almost every block of 16 is skipped by one comparison.
 inline void top_k(const float* x, int n, int k, std::vector<std::pair<float, int>>& out) {
@@ -147,6 +179,7 @@ inline void at_least(const float* x, int n, float lo, std::vector<std::pair<floa
 }
 #else
 inline int argmax_first(const float* x, int n) { return scalar::argmax_first(x, n); }
+inline Pick argmax_prob(const float* x, int n) { return scalar::argmax_prob(x, n); }
 inline void top_k(const float* x, int n, int k, std::vector<std::pair<float, int>>& out) { scalar::top_k(x, n, k, out); }
 inline void at_least(const float* x, int n, float lo, std::vector<std::pair<float, int>>& c) { scalar::at_least(x, n, lo, c); }
 #endif

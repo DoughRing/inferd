@@ -46,6 +46,11 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   16 / 32 / 64 agents: 304 -> 391, 482 -> 522, 699 -> 756 tok/s. It takes 31.6 MB a verify row, 4 GB for 64 agents. With more than 4 drafting, a
   reply can part from plain decoding's at a near-tie, as between any two step sizes. Use `NC_PF_TURNS` with it: without, nobody decodes
   while a prompt is read when the MTP head is on.
+- **NemoChonk: as many drafts as they are worth** (`NC_DRAFT_DEPTH=7`, off by default): a request drafts up to that many tokens, and each round
+  verifies the drafts that are worth their rows, by the MTP head's own probabilities and the server's step times. Mac Studio M5 Ultra,
+  64 GPU cores, with `NC_DRAFT_SEQS=64`, 1 / 12 / 32 / 48 agents: 80 -> 91, 301 -> 347, 522 -> 586, 623 -> 689 tok/s.
+  With the MTP head on, the drafter now also reads the rows of rounds in which too many requests decode to draft, 1,024 at a time, so drafts are as
+  good as before when the load falls again.
 
 ### Changed
 - **NemoChonk with the MTP head: the drafter computes a row only as far as it is used** (Mac): rows that give no draft, all of a prompt's but

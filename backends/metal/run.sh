@@ -311,12 +311,17 @@ nc_est() {  # N C MTP(0|1) -> estimated GiB in REPLY (the engine's allocation + 
     if (( $3 )); then f=56.05 a=12.930 b=0.0319 c=1.73 s=0.43; else f=54.14 a=11.434 b=0.0311 c=1.94 s=0.39; fi
   fi
   (( rows > 512 )) && f=$(( f + (rows - 512) * (s / 1024 + 4.0 * $2 / 1073741824) ))
-  # drafting for more than 4 requests (NC_DRAFT_SEQS): two verify rows more each, and a row's tapes are as large as a request's state (b)
-  local -i d=$(( $3 ? ${NC_DRAFT_SEQS:-4} : 0 )); (( d > $1 )) && d=$1
-  (( d > 4 )) && f=$(( f + 2 * b * (d - 4) ))
+  # drafting for more than 4 requests (NC_DRAFT_SEQS, NC_DRAFT_DEPTH): up to 128 verify rows instead of 8, and a row's tapes are as
+  # large as a request's state (b)
+  local -i d=${NC_DRAFT_SEQS:-4} r=${NC_DRAFT_DEPTH:-0}
+  if (( $3 && d > 4 )); then
+    (( d > $1 )) && d=$1
+    r=$(( d * ((r ? r : 1) + 1) )); (( r > 128 )) && r=128
+    (( r > 8 )) && f=$(( f + b * (r - 8) ))
+  fi
   REPLY=$(printf %.1f $(( f + a * $1 * $2 / 1e6 + b * $1 + c * $2 / 1e6 + 5.7 + 0.5 )))
 }
-nc_size() {  # -> RUNNING MAXCTX STEP NC_MTP NC_EST NC_BUDGET NC_FIT; agents / context the user set are never changed
+nc_size() {  # -> RUNNING MAXCTX STEP NC_MTP NC_DR NC_EST NC_BUDGET NC_FIT; agents / context the user set are never changed
   if (( ${NC_FLASH:-0} )); then [[ -n $o_agents ]] || RUNNING=64
   else [[ -n $o_agents ]] || RUNNING=$(( RAM_GB >= 256 ? 64 : 16 )); fi
   [[ -n $o_ctx ]] || MAXCTX=65536
@@ -325,6 +330,7 @@ nc_size() {  # -> RUNNING MAXCTX STEP NC_MTP NC_EST NC_BUDGET NC_FIT; agents / c
   STEP=512 NC_FIT=0
   metal_budget; NC_BUDGET=$REPLY
   local -F bud=$REPLY
+  NC_DR="depth 1"; (( ${NC_DRAFT_DEPTH:-0} )) && NC_DR="up to $NC_DRAFT_DEPTH drafts each"
   nc_mtp() {
     if [[ ${o_draft:-} == none ]]; then NC_MTP=0
     elif [[ -n ${MTP:-} ]]; then [[ $MTP == 0 ]] && NC_MTP=0 || NC_MTP=1
@@ -1027,7 +1033,7 @@ elif [[ ${1:-} == start ]]; then
              (( NC_FLASH )) && BRNAME="NemoChonk-Flash 422B-A24B (a 512 GB Mac Studio)" BRMIN=512
              (( NC_FIT )) || [[ ${INFERD_OVER_BUDGET:-0} == 1 ]] ||
                need "${BRNAME%% \(*} $RUNNING x $MAXCTX needs about $NC_EST GiB (weights, KV, state, the vision tower) of this Mac's $NC_BUDGET GiB Metal budget: lower --agents or --context (--over-budget starts it anyway)"
-             SIZING="$SIZING, ${NC_EST} of $NC_BUDGET GiB estimated$( (( NC_MTP )) && print -r -- ', MTP head drafting (depth 1)')" ;;
+             SIZING="$SIZING, ${NC_EST} of $NC_BUDGET GiB estimated$( (( NC_MTP )) && print -r -- ", MTP head drafting ($NC_DR)")" ;;
     esac
     # EXL3 packs (Mia 1214: ~192 GiB resident, Engram from DS_ENGRAM_FP8 on disk) and DS_X3_EXPERTS (a pack's experts
     # beside the oQ4e's spine, ~196 GiB) fit a 256 GB Mac's 224 GiB GPU budget (ds-256, 15 Dec).
@@ -1394,7 +1400,7 @@ if (( NAMED )); then  # what a named start resolved to, for the dry run and the 
   [[ -n $DRAFT ]] && drafter=$DRAFT || drafter=none
   [[ $mtp != 0 ]] && drafter="the checkpoint's MTP head (MTP=$mtp)"
   (( ${INK:-0} )) && drafter=$INK_DRAFTER
-  [[ ${BR:-} == nc ]] && { (( ${NC_MTP:-0} )) && drafter="the checkpoint's MTP head (depth 1; nc_server drafts for up to ${NC_DRAFT_SEQS:-4} decoding requests)" || drafter=none; }
+  [[ ${BR:-} == nc ]] && { (( ${NC_MTP:-0} )) && drafter="the checkpoint's MTP head ($NC_DR; nc_server drafts for up to ${NC_DRAFT_SEQS:-4} decoding requests)" || drafter=none; }
   env_line="INFERD_HOME=${(q-)PWD} DRAFT=${(q-)DRAFT}"
   [[ -n ${MTP:-} ]] && env_line+=" MTP=$MTP"
   (( GGUF )) && env_line+=" RESIDENCY=$RESIDENCY"
