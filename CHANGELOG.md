@@ -22,6 +22,8 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 - **NemoChonk on the Mac: the router's 10 experts and the indexer's 2,048 keys are picked without serial parts.** The same picks in the
   same order with the same weights; one agent 54.2 -> 56.3 tok/s. `NC_TOPK_SG=0` opts out for the router; the indexer's kernel is the old
   selection with its sums made by all threads.
+- **NemoChonk on the Mac: the gated-delta mixer of a decode step runs as one kernel** instead of five that wait for each other in each
+  of 32 layers (with drafting six). The same bits; one agent 54.2 -> 55.6 tok/s. `NC_GDP_STEP=0` opts out.
 
 ### Fixed
 - **NemoChonk with the MTP head: fewer good drafts after a request that ended with its first token** (Mac and DGX Spark): the drafter then
