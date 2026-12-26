@@ -24,6 +24,9 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   selection with its sums made by all threads.
 - **NemoChonk on the Mac: the gated-delta mixer of a decode step runs as one kernel** instead of five that wait for each other in each
   of 32 layers (with drafting six). The same bits; one agent 54.2 -> 55.6 tok/s. `NC_GDP_STEP=0` opts out.
+- **NemoChonk on the Mac: a block's routed experts run beside its mixer and shared expert**, which need nothing of each other until the
+  block's last write, and the attention's projections beside each other. The same bits; GPU time a step 16.1 -> 14.9 ms at one row,
+  52.5 -> 47.7 at 16, 103 -> 98 at 64, a 2,048-row prompt chunk 613 -> 570 (Mac Studio M5 Ultra, 64 GPU cores). `NC_BESIDE=0` opts out.
 
 ### Fixed
 - **NemoChonk with the MTP head: fewer good drafts after a request that ended with its first token** (Mac and DGX Spark): the drafter then
