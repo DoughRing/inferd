@@ -13,6 +13,11 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+### Changed
+- **NemoChonk with the MTP head: the drafter computes a row only as far as it is used** (Mac): rows that give no draft, all of a prompt's but
+  its last, leave their keys and values and skip the drafter's attention, experts and feed-forward. Same replies. Mac Studio M5 Ultra,
+  64 GPU cores, head on: prompts of 8,000 / 32,000 tokens 3,465 / 3,059 -> 3,564 / 3,193 tok/s.
+
 ### Fixed
 - **NemoChonk with the MTP head: fewer good drafts after a request that ended with its first token** (Mac and DGX Spark): the drafter then
   read the prompts behind it in the same step with one another's hidden states. No token was wrong; of the drafts of three such
