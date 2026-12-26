@@ -15,6 +15,7 @@
 #include <map>
 #include <mach/mach.h>
 #include <random>
+#include <span>
 #include <sstream>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -592,6 +593,13 @@ int main(int argc, char** argv) {
             if (r->slot < 0) continue;
           }
           streams.push_back(r);
+        }
+        if (shared) {  // decoding requests on one text side by side: the indexer scores the keys they share once (NC_IX_MMA)
+          auto blocks = [&](const srv::Stream* x) {
+            const Req* r = static_cast<const Req*>(x);
+            return std::span(m.pool.tab + (size_t)r->slot * m.pool.per, r->decoding ? m.pool.size[r->slot] : 0);
+          };
+          std::ranges::stable_sort(streams, std::ranges::lexicographical_compare, blocks);
         }
         // NC_KEEPALIVE_S (lane ncopt, 19 Dec): a request still prefilling gets {"id", "ka": tokens fed} every N s, so the
         // front end's INFERD_EVENT_TIMEOUT (1,800 s without an engine event) does not abandon a long cold prompt (a 506k

@@ -738,10 +738,11 @@ struct Model {
       e.groups(MTLSizeMake(4, n, 1), MTLSizeMake(256, 1, 1));
     }
   }
-  // NC_IX_MMA: the indexer scores each sequence of 16 rows or more (a prompt chunk) by itself on the tensor units, the rows
-  // between two of them together as before. ix_parts: those parts of a step, empty if it has no such sequence
+  // NC_IX_MMA: the indexer scores 16 rows or more on the tensor units, over the keys that they have in common: a prompt chunk's
+  // rows over all of theirs, decoding rows of slots that begin with the same blocks (NC_KV_SHARE) over those. The rest is scored
+  // key by key as before. ix_parts: these parts of a step, keys from .. keys - 1; empty: all as before
   const bool ix_mma = g.nax && knob::on(KN::NC_IX_MMA);
-  struct IxPart { int r0, n, keys; bool mma; };
+  struct IxPart { int r0, n, from, keys; bool mma; };
   std::vector<IxPart> ix_parts;
   void ix_scores(Enc& e, const Layer& y, NcIx a, const IxPart& p) {
     static const char* const nm[3][3] = {{"nc_ix_score", "nc_ix_score_b16", "nc_ix_score_q8"}, {"nc_ix_score_t", "nc_ix_score_t_b16", "nc_ix_score_t_q8"},
@@ -750,9 +751,9 @@ struct Model {
     a.T = p.n;
     e.k(nm[p.mma ? 2 : tile ? 1 : 0][ixq]).buf(0, BufRef(ixqo, (size_t)p.r0 * a.ldq * 2)).buf(1, BufRef(ixkwo, (size_t)p.r0 * a.ldk * 2))
         .buf(2, ixk[y.aidx]).buf(3, BufRef(ixsc, (size_t)p.r0 * a.ctx * 4)).args(4, a).buf(5, BufRef(rtab, (size_t)p.r0 * 16))
-        .buf(6, ixs[y.aidx]).args(7, p.keys).buf(12, kvblk);
+        .buf(6, ixs[y.aidx]).args(7, p.keys).args(8, p.from).buf(12, kvblk);
     if (p.mma) e.groups(MTLSizeMake((p.keys + 127) / 128, (p.n + 15) / 16, 1), MTLSizeMake(128, 1, 1));
-    else e.groups(MTLSizeMake((p.keys + 7) / 8, tile ? (p.n + 15) / 16 : p.n, 1), MTLSizeMake(256, 1, 1));
+    else e.groups(MTLSizeMake((p.keys - p.from + 7) / 8, tile ? (p.n + 15) / 16 : p.n, 1), MTLSizeMake(256, 1, 1));
   }
   // maxn: the most keys a row of the step has (its position + 1). Only the first Tq rows attend, the others leave their keys
   void attn(Enc& e, const Layer& y, int T, int maxn, int Tq = INT_MAX) {
@@ -785,7 +786,7 @@ struct Model {
       if (far) {
         e.par();
         lin(e, ixln, y.ixq, ixqo, T, cfg.ixH * 128, cfg.D, false, 0, &y.qixq);
-        if (ix_parts.empty()) ix_scores(e, y, ix, {0, T, maxn, false});
+        if (ix_parts.empty()) ix_scores(e, y, ix, {0, T, 0, maxn, false});
         for (const IxPart& p : ix_parts) ix_scores(e, y, ix, p);
         NcSel sl{T, cfg.topk, max_ctx};
         e.k(ix_radix ? "nc_ix_topk_radix" : "nc_ix_topk").buf(0, ixsc).buf(1, ixidx).buf(2, ixcnt).args(3, sl).buf(4, rtab).buf(12, kvblk);
@@ -1108,14 +1109,29 @@ struct Model {
   struct Seq { int slot, pos0, n; const int* tok; int out = 1; const uint16_t* emb = nullptr; const int* eix = nullptr; };
   void ix_split(const std::vector<Seq>& seqs) {
     ix_parts.clear();
-    if (!ix_mma || std::none_of(seqs.begin(), seqs.end(), [](const Seq& q) { return q.n >= 16; })) return;
+    if (!ix_mma) return;
     int r = 0;
-    for (const Seq& q : seqs) {
-      const bool mma = q.n >= 16;
-      if (mma || ix_parts.empty() || ix_parts.back().mma) ix_parts.push_back({r, 0, 0, mma});
-      ix_parts.back().n += q.n;
-      ix_parts.back().keys = std::max(ix_parts.back().keys, q.pos0 + q.n);
-      r += q.n;
+    for (size_t i = 0, j; i < seqs.size(); i = j) {
+      IxPart p{r, 0, 0, 0, seqs[i].n >= 16};
+      int same = seqs[i].pos0 / KvPool::kPos;  // the blocks that all rows of the part begin with
+      for (j = i; j < seqs.size() && (j == i || (!p.mma && seqs[j].n < 16)); j++) {
+        const Seq& q = seqs[j];
+        const int c = pool.common(seqs[i].slot, q.slot, std::min(same, q.pos0 / KvPool::kPos));
+        if (j > i && (c == 0 || c < same / 2)) break;
+        same = c;
+        p.n += q.n;
+        p.keys = std::max(p.keys, q.pos0 + q.n);
+      }
+      r += p.n;
+      if (!p.mma && p.n >= 16 && same) {
+        p.from = same * KvPool::kPos;
+        ix_parts.push_back({p.r0, p.n, 0, p.from, true});
+      }
+      IxPart* last = ix_parts.empty() ? nullptr : &ix_parts.back();
+      if (last && !last->mma && !last->from && !p.mma) {  // both row by row over all keys: one part
+        last->n += p.n;
+        last->keys = std::max(last->keys, p.keys);
+      } else ix_parts.push_back(p);
     }
   }
   double step(const std::vector<Seq>& seqs) {

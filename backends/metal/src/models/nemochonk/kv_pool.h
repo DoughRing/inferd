@@ -39,6 +39,11 @@ struct KvPool {
     return true;
   }
   bool grow(int s, int npos) { return !blocks || size[s] >= need(npos) || hold(s, npos); }  // at least those
+  int common(int a, int b, int most) const {  // how many blocks slots a and b both begin with, up to most
+    int n = 0;
+    while (n < most && tab[(size_t)a * per + n] == tab[(size_t)b * per + n]) n++;
+    return n;
+  }
   // Slot dst goes on after the first npos positions of slot src, or of its own (src == dst), and holds no more than those. Whole
   // blocks are held in common. A last partial one is written on, so it is dst's own: the caller copies its rows from block
   // copy.first to copy.second, unless both are -1. false: no block left for it
