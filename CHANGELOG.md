@@ -19,6 +19,9 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   64 GPU cores, head on: prompts of 8,000 / 32,000 tokens 3,465 / 3,059 -> 3,564 / 3,193 tok/s.
 - **NemoChonk on the Mac: a layer's write into the residual streams and the next layer's read load a whole row at once**, not one part
   after the other. The same bits; one agent 54.2 -> 57.6 tok/s. `NC_FUSE_AHEAD=0` opts out.
+- **NemoChonk on the Mac: the router's 10 experts and the indexer's 2,048 keys are picked without serial parts.** The same picks in the
+  same order with the same weights; one agent 54.2 -> 56.3 tok/s. `NC_TOPK_SG=0` opts out for the router; the indexer's kernel is the old
+  selection with its sums made by all threads.
 
 ### Fixed
 - **NemoChonk with the MTP head: fewer good drafts after a request that ended with its first token** (Mac and DGX Spark): the drafter then
