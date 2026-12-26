@@ -153,8 +153,10 @@ struct Model {
   struct DRow { int slot, pos, tok; };
   double draft(const std::vector<DRow>& rows, const bf16* H, const std::vector<int>& outs);
   const bf16* gather_hidden(const bf16* src, const std::vector<int>& rows);
+  void hold_hidden(const std::vector<int>& rows, int at);  // rows of the last step (fin) into mhin from its row `at` on
   const bf16* fin_buf() const { return fin; }
   const bf16* mh_buf() const { return fout; }  // the output hiddens of the last drafter pass's outs, in their order
+  const bf16* mhin_buf() const { return mhin; }
   int tape_capacity() const { return tape_rows; }
   const float* draft_logits() const { return h_dlog; }
   const bf16* fin_rows(int r0) const { return fin + (size_t)r0 * cfg.D; }
@@ -162,6 +164,7 @@ struct Model {
   void enable_spec(int rows);
   void set_tape(bool on) { tape_on = on; }
   double commit_rows(int slot, int k);
+  double commit_rows(const std::vector<std::pair<int, int>>& back) { double t = 0; for (auto& x : back) t += commit_rows(x.first, x.second); return t; }
   size_t state_bytes() const;
   void save_state(int s, std::vector<char>& out) const;
   void load_state(int s, const std::vector<char>& in);

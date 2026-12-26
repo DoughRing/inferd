@@ -41,6 +41,11 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   token comes after 9.8 s instead of 11.7. With 24 agents at work replies are 18% faster, and prompts of 8,000 to 30,000 tokens have
   their first token after 12 s instead of 18 (median). A reply's longest pause grows from 0.27 to 0.86 s. A higher percentage makes
   replies faster and long prompts wait longer. With up to 8 requests decoding, what is read beside a reply no longer changes its bits.
+- **NemoChonk: drafts for more than four requests** (`NC_DRAFT_SEQS=64`; default 4, as before): up to that many decoding requests draft one
+  token each with the MTP head, in the rounds where `nc_server`'s own step times say it pays. Mac Studio M5 Ultra, 64 GPU cores,
+  16 / 32 / 64 agents: 304 -> 391, 482 -> 522, 699 -> 756 tok/s. It takes 31.6 MB a verify row, 4 GB for 64 agents. With more than 4 drafting, a
+  reply can part from plain decoding's at a near-tie, as between any two step sizes. Use `NC_PF_TURNS` with it: without, nobody decodes
+  while a prompt is read when the MTP head is on.
 
 ### Changed
 - **NemoChonk with the MTP head: the drafter computes a row only as far as it is used** (Mac): rows that give no draft, all of a prompt's but

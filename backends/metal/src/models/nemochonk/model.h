@@ -212,8 +212,14 @@ struct Model {
     }
     return BufRef(mhin);
   }
+  // rows of the last step (indices into fin) put aside for the drafter, into mhin from its row `at` on; between two passes
+  void hold_hidden(const std::vector<int>& rows, int at) {
+    const size_t b = (size_t)cfg.D * 2;
+    for (size_t i = 0; i < rows.size(); i++) memcpy((char*)mhin.contents + (at + i) * b, (const char*)fin.contents + rows[i] * b, b);
+  }
   id<MTLBuffer> fin_buf() const { return fin; }
   id<MTLBuffer> mh_buf() const { return fout; }  // the output hiddens of the last drafter pass's outs, in their order
+  id<MTLBuffer> mhin_buf() const { return mhin; }
   // speculative verify tapes (enable_spec): per GDP layer the state / conv tail after each verify row
   int tape_rows = 0;
   bool tape_on = false;
@@ -1439,14 +1445,15 @@ struct Model {
   }
   void set_tape(bool on) { tape_on = on; }
   int tape_capacity() const { return tape_rows; }
-  double commit_rows(int slot, int k) {
+  double commit_rows(int slot, int k) { return commit_rows({{slot, k}}); }
+  double commit_rows(const std::vector<std::pair<int, int>>& back) {  // {slot, k} each, in one submission
     const size_t C = cfg.convC(), ss = (size_t)cfg.gH * cfg.dv * cfg.dk;
     double t = 0;
     @autoreleasepool {
       id<MTLCommandBuffer> cb = [g.queue commandBuffer];
       Enc e(g, cb);
       const uint n1 = (uint)ss, n2 = (uint)(3 * C);
-      for (int i = 0; i < nG; i++) {
+      for (const auto& [slot, k] : back) for (int i = 0; i < nG; i++) {
         e.k("nc_copy_f").buf(0, BufRef(tapes[i], (size_t)k * ss * 4)).buf(1, BufRef(sst[i], (size_t)slot * ss * 4)).args(2, n1);
         e.threads(MTLSizeMake(n1, 1, 1), MTLSizeMake(256, 1, 1));
         e.k("nc_copy_f").buf(0, BufRef(tapec[i], (size_t)k * 3 * C * 4)).buf(1, BufRef(cst[i], (size_t)slot * 3 * C * 4)).args(2, n2);

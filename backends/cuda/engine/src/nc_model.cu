@@ -2118,6 +2118,12 @@ const bf16* Model::gather_hidden(const bf16* src, const std::vector<int>& rows) 
   CK(cudaStreamSynchronize(st));
   return mhin;
 }
+void Model::hold_hidden(const std::vector<int>& rows, int at) {
+  memcpy(h_otab, rows.data(), rows.size() * 4);
+  CK(cudaMemcpyAsync(otab, h_otab, rows.size() * 4, cudaMemcpyHostToDevice, st));
+  k_gather_rows<<<dim3(cdiv(cfg.D, 256), (int)rows.size()), 256, 0, st>>>(fin, otab, mhin + (size_t)at * cfg.D, cfg.D);
+  CK(cudaStreamSynchronize(st));
+}
 
 void Model::enable_spec(int rows) {
   tape_rows = rows;

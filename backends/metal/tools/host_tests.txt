@@ -22,6 +22,7 @@ srvproto_test     cc    -     -
 srvconn_test      cc    -     -
 sampler_test      cc    -     -
 fast_pick_test    cc    -     -
+draft_policy_test cc    -     -
 seed_test         cc    -     -
 srvloop_test      cc    -     -
 kvelastic_test    cc    -     -

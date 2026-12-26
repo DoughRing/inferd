@@ -44,8 +44,8 @@
 #                               fit of 0.8.0's capacity starts) with room for the front end's vision tower; default
 #                               64 x 65536 (256 GB+) or 16 x 65536, fewer agents (then shorter contexts) where that does
 #                               not fit; the checkpoint's MTP head drafts (depth 1) for starts of up to 4 agents (where it
-#                               was measured to pay; nc_server drafts for at most 4 decoding requests); --draft none or
-#                               MTP=0|1 overrides. The front end's tokenizer / template view (tools/nc_hfview.py) is
+#                               was measured to pay; nc_server drafts for at most 4 decoding requests; NC_DRAFT_SEQS=N
+#                               makes both N); --draft none or MTP=0|1 overrides. The front end's tokenizer / template view (tools/nc_hfview.py) is
 #                               built once per checkpoint in INFERD_CACHE/nc. NemoChonk-Flash 422B-A24B (named model
 #                               `nemochonk-flash`, 0.8.1) runs on the same engine on a 512 GB Mac Studio (231 GiB of
 #                               weights; refused on smaller Macs, --over-budget overrides), sized the same way from
@@ -311,6 +311,9 @@ nc_est() {  # N C MTP(0|1) -> estimated GiB in REPLY (the engine's allocation + 
     if (( $3 )); then f=56.05 a=12.930 b=0.0319 c=1.73 s=0.43; else f=54.14 a=11.434 b=0.0311 c=1.94 s=0.39; fi
   fi
   (( rows > 512 )) && f=$(( f + (rows - 512) * (s / 1024 + 4.0 * $2 / 1073741824) ))
+  # drafting for more than 4 requests (NC_DRAFT_SEQS): two verify rows more each, and a row's tapes are as large as a request's state (b)
+  local -i d=$(( $3 ? ${NC_DRAFT_SEQS:-4} : 0 )); (( d > $1 )) && d=$1
+  (( d > 4 )) && f=$(( f + 2 * b * (d - 4) ))
   REPLY=$(printf %.1f $(( f + a * $1 * $2 / 1e6 + b * $1 + c * $2 / 1e6 + 5.7 + 0.5 )))
 }
 nc_size() {  # -> RUNNING MAXCTX STEP NC_MTP NC_EST NC_BUDGET NC_FIT; agents / context the user set are never changed
@@ -325,7 +328,7 @@ nc_size() {  # -> RUNNING MAXCTX STEP NC_MTP NC_EST NC_BUDGET NC_FIT; agents / c
   nc_mtp() {
     if [[ ${o_draft:-} == none ]]; then NC_MTP=0
     elif [[ -n ${MTP:-} ]]; then [[ $MTP == 0 ]] && NC_MTP=0 || NC_MTP=1
-    else (( RUNNING <= 4 )) && NC_MTP=1 || NC_MTP=0; fi
+    else (( RUNNING <= ${NC_DRAFT_SEQS:-4} )) && NC_MTP=1 || NC_MTP=0; fi
   }
   while true; do
     nc_mtp; nc_est $RUNNING $MAXCTX $NC_MTP; NC_EST=$REPLY
@@ -1391,7 +1394,7 @@ if (( NAMED )); then  # what a named start resolved to, for the dry run and the 
   [[ -n $DRAFT ]] && drafter=$DRAFT || drafter=none
   [[ $mtp != 0 ]] && drafter="the checkpoint's MTP head (MTP=$mtp)"
   (( ${INK:-0} )) && drafter=$INK_DRAFTER
-  [[ ${BR:-} == nc ]] && { (( ${NC_MTP:-0} )) && drafter="the checkpoint's MTP head (depth 1; nc_server drafts for up to 4 decoding requests)" || drafter=none; }
+  [[ ${BR:-} == nc ]] && { (( ${NC_MTP:-0} )) && drafter="the checkpoint's MTP head (depth 1; nc_server drafts for up to ${NC_DRAFT_SEQS:-4} decoding requests)" || drafter=none; }
   env_line="INFERD_HOME=${(q-)PWD} DRAFT=${(q-)DRAFT}"
   [[ -n ${MTP:-} ]] && env_line+=" MTP=$MTP"
   (( GGUF )) && env_line+=" RESIDENCY=$RESIDENCY"

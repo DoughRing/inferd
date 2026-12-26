@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 710 knobs: 59 same-bits, 125 bit-changing, 288 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 90 experimental, 148 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 711 knobs: 59 same-bits, 126 bit-changing, 288 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 90 experimental, 148 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -23,7 +23,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `FN_ATTN_P16` | 0 | 0 | 1 | 0 | bit-changing | flash-next | Flash-Next attn_fn (decode / verify rows, QSA tiles): bf16 P instead of the hi/lo split (PPrec HiLo, the exact default since 22 Nov); on in `legacy` |
 | `FN_ROUTER_BF16` | 0 | 0 | 1 | 0 | bit-changing | flash-next | Flash-Next prefill (>= FN_ROUTER_GEMM rows): bf16 router logits (the bf16 GEMM) instead of fp32 (split-K GEMM, fp32 out, as decode); on in `legacy` |
 
-## correctness (125)
+## correctness (126)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -152,6 +152,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `NC_ATT_CHUNK` | bit-changing | all | 0 | 0 | 0 | 0 | OPT-IN: NemoChonk-Nano (Mac, NAX): attention over a row's keys in chunks of 128 side by side, all heads from one read of their K / V rows on the tensor units, for up to 2,048 keys (all of them, or the indexer's). fp32 sums in another order, softmax weights as halves (D16 reorder, KL-gated) |
 | `NC_IX_MMA` | bit-changing | all | 0 | 0 | 0 | 0 | OPT-IN: NemoChonk (Mac, NAX): the DSA indexer's scores for a prompt chunk's rows (sequences of 16 rows or more in a step) on the tensor units, 16 rows x 32 keys a tile. fp32 sums in another order (D16 reorder, KL-gated: another key can be picked at the edge of the top 2,048) |
 | `NC_PF_TURNS` | bit-changing | all | 0 | 0 | 0 | 0 | nc_server (NemoChonk): while requests decode, prompts are read in steps of their own of up to NC_PF_CHUNK rows, and decode steps get at least N% of the time; 0 = one step for both (0.8.2; with the MTP head: prompts first). A prompt that fits in a step is read whole, and its last rows (under 17) are ... |
+| `NC_DRAFT_SEQS` | bit-changing | all | 4 | 4 | 4 | 4 | nc_server (NemoChonk), MTP on: up to N decoding requests draft. Up to 4 (0.8.2) a verify step has <= 8 rows, all on the row kernels, and replies are bit for bit plain decoding's. Above 4, drafts are made in the rounds where nc_server's own step times say they pay (nc::DraftPolicy), and a verify step... |
 
 ## perf (297)
 
