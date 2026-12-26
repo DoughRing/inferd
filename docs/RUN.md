@@ -19,7 +19,7 @@
 | `--port N` | HTTP port (8300) |
 | `--agents N` | concurrent agents to size for; also sets snapshot slots unless `--snapshots` is given |
 | `--context N`, `--agent-context N` | longest context; the per-agent context used for sizing (16384) |
-| `--kv GiB`, `--snapshots N` | explicit KV pool and state-snapshot slots |
+| `--kv GiB`, `--snapshots N` | explicit KV pool and state-snapshot slots. NemoChonk: `--kv` is one KV budget for all agents instead of a whole `--context` for each ([MODELS.md](MODELS.md)) |
 | `--spill DIR\|off` | SSD tier (on by default below 256 GB) |
 | `--kv-min GiB`, `--kv-max GiB`, `--kv-shared GiB` | elastic KV (opt-in, 0.5.6; any of them turns `ELASTIC_KV` on): the KV this engine always keeps (planned as `--kv`), its largest lease, and the KV budget all engines on this Mac share. See [SERVING.md](SERVING.md#elastic-kv-several-models-on-one-mac) |
 | `--quant keep\|a8\|a4` | quantise a bf16 / HF / GGUF checkpoint at load (lossy; [LOADING.md](LOADING.md)) |

@@ -45,11 +45,12 @@
 #                               64 x 65536 (256 GB+) or 16 x 65536, fewer agents (then shorter contexts) where that does
 #                               not fit; the checkpoint's MTP head drafts (depth 1) for starts of up to 4 agents (where it
 #                               was measured to pay; nc_server drafts for at most 4 decoding requests; NC_DRAFT_SEQS=N
-#                               makes both N); --draft none or MTP=0|1 overrides. The front end's tokenizer / template view (tools/nc_hfview.py) is
-#                               built once per checkpoint in INFERD_CACHE/nc. NemoChonk-Flash 422B-A24B (named model
-#                               `nemochonk-flash`, 0.8.1) runs on the same engine on a 512 GB Mac Studio (231 GiB of
-#                               weights; refused on smaller Macs, --over-budget overrides), sized the same way from
-#                               its own allocation fit.
+#                               makes both N); --draft none or MTP=0|1 overrides. --kv GiB: one K / V budget for all agents
+#                               (NC_KV_GIB) instead of a whole context for each; --context is then only the longest a
+#                               request may be. The front end's tokenizer / template view (tools/nc_hfview.py) is built once
+#                               per checkpoint in INFERD_CACHE/nc. NemoChonk-Flash 422B-A24B (named model `nemochonk-flash`,
+#                               0.8.1) runs on the same engine on a 512 GB Mac Studio (231 GiB of weights; refused on
+#                               smaller Macs, --over-budget overrides), sized the same way from its own allocation fit.
 #                               Removed after v0.7.2 (refused with a pointer to that release): Hy4-flash, GLM-5.3-Flash, GLM-5.3
 #                               and the small Qwen3.5 dense builds (0.8B / 2B / 4B / 9B).
 #                               DeepSeek: Engram tables (tools/ds_engram_tables.py) and, for a checkpoint without a chat
@@ -299,8 +300,10 @@ metal_budget() {
 # These starts had room for 512 prompt rows a step. Now it is NC_PF_IDLE rows (nc_server: 8,192 with 192 GB or more, else 2,048), and
 # each takes 4 bytes a token of context (the indexer's scores) and s / 1,024 GiB of other scratch (from the buffers' sizes; Nano:
 # within 0.1 GiB of 20 starts on the 256 GB Mac Studio, 1 to 128 agents x 8,192 to 98,304, with 2,048 and 8,192 rows).
+# NC_KV_GIB (--kv): that many GiB in place of N x C tokens. What still grows with C then is the indexer's score table; and as N can be
+# large then, a snapshot for each slot is counted too (the size of its state).
 nc_est() {  # N C MTP(0|1) -> estimated GiB in REPLY (the engine's allocation + the tower + the margin); NC_FLASH=1: Flash
-  local -F f a b c s
+  local -F f a b c s k kv=${NC_KV_GIB:-0}
   local -i rows=${NC_PF_IDLE:--1}
   (( rows < 0 )) && rows=$(( RAM_GB >= 192 ? 8192 : 2048 ))
   if (( ${NC_FLASH:-0} )); then  # Flash: exact only (its 8-bit caches were not measured; NC_KV8 keeps this, larger, estimate)
@@ -315,12 +318,16 @@ nc_est() {  # N C MTP(0|1) -> estimated GiB in REPLY (the engine's allocation + 
   local -i r=${NC_DRAFT_DEPTH:-0}
   (( ${NC_DRAFT_COPY:-0} )) && r=7
   (( $3 )) && f=$(( f + 0.09 * b * (r ? r : 1) * $1 ))
-  REPLY=$(printf %.1f $(( f + a * $1 * $2 / 1e6 + b * $1 + c * $2 / 1e6 + 5.7 + 0.5 )))
+  typeset -gi NC_KV_TOK=$(( kv * 1e6 / a ))  # what the budget holds
+  k=$(( a * $1 * $2 / 1e6 ))
+  (( kv > 0 )) && k=$(( (kv < k ? kv : k) + 4.0 * $1 * $2 / 1073741824 + b * $1 ))
+  REPLY=$(printf %.1f $(( f + k + b * $1 + c * $2 / 1e6 + 5.7 + 0.5 )))
 }
 nc_size() {  # -> RUNNING MAXCTX STEP NC_MTP NC_DR NC_EST NC_BUDGET NC_FIT; agents / context the user set are never changed
   if (( ${NC_FLASH:-0} )); then [[ -n $o_agents ]] || RUNNING=64
   else [[ -n $o_agents ]] || RUNNING=$(( RAM_GB >= 256 ? 64 : 16 )); fi
   [[ -n $o_ctx ]] || MAXCTX=65536
+  [[ ${NC_KV_GIB:-0} == <->(|.<->) ]] || die "--kv (NC_KV_GIB) must be a number of GiB (got '$NC_KV_GIB')"
   int_in agents "$RUNNING" 1 4096
   int_in max_ctx "$MAXCTX" 2048 1048576
   STEP=512 NC_FIT=0
@@ -336,6 +343,7 @@ nc_size() {  # -> RUNNING MAXCTX STEP NC_MTP NC_DR NC_EST NC_BUDGET NC_FIT; agen
   while true; do
     nc_mtp; nc_est $RUNNING $MAXCTX $NC_MTP; NC_EST=$REPLY
     (( NC_EST <= bud )) && { NC_FIT=1; return; }
+    (( ${NC_KV_GIB:-0} > 0 )) && return  # fewer agents would not make room
     if [[ -z $o_agents ]] && (( RUNNING > 1 )); then RUNNING=$(( RUNNING / 2 ))
     elif [[ -z $o_ctx ]] && (( MAXCTX > 8192 )); then MAXCTX=$(( MAXCTX / 2 ))
     else return; fi
@@ -828,7 +836,7 @@ elif [[ ${1:-} == start ]]; then
       # weights, state and scratch, less the headroom). Any of them turns ELASTIC_KV on.
       --kv-min) o_kv=$2; export ELASTIC_KV=1 KV_MIN_GIB=$2 ;; --kv-max) export ELASTIC_KV=1 KV_MAX_GIB=$2 ;;
       --kv-shared) export ELASTIC_KV=1 KV_SHARED_GIB=$2 ;;
-      --tokenizer) o_tok=$2 ;; --context) o_ctx=$2 ;; --kv) o_kv=$2 ;; --snapshots) o_snaps=$2 ;; --spill) o_spill=$2 ;; --agent-context) o_actx=$2 ;;
+      --tokenizer) o_tok=$2 ;; --context) o_ctx=$2 ;; --kv) o_kv=$2; export NC_KV_GIB=$2 ;; --snapshots) o_snaps=$2 ;; --spill) o_spill=$2 ;; --agent-context) o_actx=$2 ;;
       --quant) case $2 in keep) export LOAD_QUANT=0 ;; a8|8) export LOAD_QUANT=8 ;; a4|4) export LOAD_QUANT=4 ;;
                  *) die "start: --quant keep|a8|a4 (got '$2')" ;; esac ;;
     esac
@@ -1028,9 +1036,11 @@ elif [[ ${1:-} == start ]]; then
       nc)    nc_size
              BRNAME="NemoChonk Nano 95B-A7B" BRMIN=96
              (( NC_FLASH )) && BRNAME="NemoChonk-Flash 422B-A24B (a 512 GB Mac Studio)" BRMIN=512
+             nc_kv=; (( ${NC_KV_GIB:-0} > 0 )) && nc_kv="$NC_KV_GIB GiB of K / V for all agents"
              (( NC_FIT )) || [[ ${INFERD_OVER_BUDGET:-0} == 1 ]] ||
-               need "${BRNAME%% \(*} $RUNNING x $MAXCTX needs about $NC_EST GiB (weights, KV, state, the vision tower) of this Mac's $NC_BUDGET GiB Metal budget: lower --agents or --context (--over-budget starts it anyway)"
-             SIZING="$SIZING, ${NC_EST} of $NC_BUDGET GiB estimated$( (( NC_MTP )) && print -r -- ", MTP head drafting ($NC_DR)")" ;;
+               need "${BRNAME%% \(*} $RUNNING x $MAXCTX${nc_kv:+, $nc_kv,} needs about $NC_EST GiB (weights, KV, state, the vision tower) of this Mac's $NC_BUDGET GiB Metal budget: lower ${nc_kv:+--kv, }--agents or --context (--over-budget starts it anyway)"
+             [[ -z $nc_kv ]] || (( NC_KV_TOK >= MAXCTX )) || need "--kv $NC_KV_GIB holds $NC_KV_TOK tokens in all, fewer than one --context $MAXCTX: raise --kv or lower --context"
+             SIZING="$SIZING, ${NC_EST} of $NC_BUDGET GiB estimated${nc_kv:+, $nc_kv}$( (( NC_MTP )) && print -r -- ", MTP head drafting ($NC_DR)")" ;;
     esac
     # EXL3 packs (Mia 1214: ~192 GiB resident, Engram from DS_ENGRAM_FP8 on disk) and DS_X3_EXPERTS (a pack's experts
     # beside the oQ4e's spine, ~196 GiB) fit a 256 GB Mac's 224 GiB GPU budget (ds-256, 15 Dec).
@@ -1412,7 +1422,7 @@ if (( DRY )); then  # print what a start would run, and start nothing
   if [[ -n $BRSRV ]]; then
     print -r -- "sizing    for a $SIZING (this Mac: $RAM_GB GB): agents $RUNNING, max context $MAXCTX, prefill rows $STEP"
     print -r -- "SSD tier  off"
-    print -r -- "engine    cd ${(q-)PWD} && INFERD_HOME=${(q-)PWD} ./build/$BRSRV ${(j: :)${(@q-)BRARGS}}"
+    print -r -- "engine    cd ${(q-)PWD} && INFERD_HOME=${(q-)PWD}${NC_KV_GIB:+ NC_KV_GIB=$NC_KV_GIB} ./build/$BRSRV ${(j: :)${(@q-)BRARGS}}"
   elif (( ${INK:-0} )); then
     print -r -- "sizing    for a $SIZING (this Mac: $RAM_GB GB): agents $RUNNING, max context $MAXCTX, prefill rows $PFROWS (estimated $INK_EST GiB)"
     print -r -- "SSD tier  off"

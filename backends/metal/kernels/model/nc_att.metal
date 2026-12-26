@@ -19,7 +19,7 @@ template <int SEL, typename KT>
 kernel void nc_att_chunk(device bfloat* Xq [[buffer(0)]], device const vec<KT, 4>* kc [[buffer(1)]], device const vec<KT, 4>* vc [[buffer(2)]],
                          device float* part [[buffer(3)]], constant NcAtt& a [[buffer(4)]], device const int* idx [[buffer(5)]],
                          device const int* cnt [[buffer(6)]], device const int4* rt [[buffer(7)]], device const float* ks [[buffer(8)]],
-                         device const float* vs [[buffer(9)]], uint2 tg [[threadgroup_position_in_grid]],
+                         device const float* vs [[buffer(9)]], device const int* blk [[buffer(12)]], uint2 tg [[threadgroup_position_in_grid]],
                          uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
                          uint sg [[simdgroup_index_in_threadgroup]]) {
   using namespace mpp::tensor_ops;
@@ -38,7 +38,7 @@ kernel void nc_att_chunk(device bfloat* Xq [[buffer(0)]], device const vec<KT, 4
     if (tid < 16) { out[4096 + tid] = -INFINITY; out[4112 + tid] = 0; }
     return;
   }
-  const int i0 = k0 + min((int)tid, n - 1), kr = rt[t].x * a.ctx + (SEL ? idx[(size_t)t * a.topk + i0] : i0);
+  const int i0 = k0 + min((int)tid, n - 1), kr = SEL ? idx[(size_t)t * a.topk + i0] : (int)nc_row(blk, a.ctx, rt[t].x, i0);
   row[tid] = kr;
   // scores: heads x keys, a lane copies its key
   {
@@ -117,7 +117,7 @@ kernel void nc_att_chunk(device bfloat* Xq [[buffer(0)]], device const vec<KT, 4
   }
 }
 #define NC_ATTC(N, S, KT) \
-  template [[host_name(N)]] kernel void nc_att_chunk<S, KT>(device bfloat*, device const vec<KT, 4>*, device const vec<KT, 4>*, device float*, constant NcAtt&, device const int*, device const int*, device const int4*, device const float*, device const float*, uint2, uint, uint, uint);
+  template [[host_name(N)]] kernel void nc_att_chunk<S, KT>(device bfloat*, device const vec<KT, 4>*, device const vec<KT, 4>*, device float*, constant NcAtt&, device const int*, device const int*, device const int4*, device const float*, device const float*, device const int*, uint2, uint, uint, uint);
 NC_ATTC("nc_att_chunk", 0, bfloat) NC_ATTC("nc_att_chunk_q8", 0, int8_t) NC_ATTC("nc_att_chunk_sel", 1, bfloat) NC_ATTC("nc_att_chunk_sel_q8", 1, int8_t)
 
 // a row's chunks joined: Y [T][16][256] bf16. grid (4, T), 256 threads: a thread is a head and four dimensions
@@ -155,7 +155,8 @@ kernel void nc_att_join(device const float* part [[buffer(0)]], device bfloat* Y
 template <typename KT>
 kernel void nc_ix_score_mma(device bfloat* Q [[buffer(0)]], device const bfloat* KW [[buffer(1)]], device KT* K [[buffer(2)]],
                             device float* Sc [[buffer(3)]], constant NcIx& a [[buffer(4)]], device const int4* rt [[buffer(5)]],
-                            device const float* KS [[buffer(6)]], constant int& keys [[buffer(7)]], uint2 tg [[threadgroup_position_in_grid]],
+                            device const float* KS [[buffer(6)]], constant int& keys [[buffer(7)]], device const int* blk [[buffer(12)]],
+                            uint2 tg [[threadgroup_position_in_grid]],
                             uint sg [[simdgroup_index_in_threadgroup]]) {
   using namespace mpp::tensor_ops;
   using T2 = dextents<int32_t, 2>;
@@ -164,7 +165,7 @@ kernel void nc_ix_score_mma(device bfloat* Q [[buffer(0)]], device const bfloat*
   matmul2d<desc, execution_simdgroup> op;
   const int t0 = tg.y * 16, s0 = (tg.x * 4 + sg) * 32;
   if (s0 >= keys) return;
-  const size_t base = (size_t)rt[0].x * a.ctx + s0;
+  const size_t base = nc_row(blk, a.ctx, rt[0].x, s0);
   const array<int32_t, 2> stride = {1, a.ldq};
   tensor<device KT, T2, tensor_inline> k(K + base * 128, T2(128, min(32, keys - s0)));  // matmul2d keeps to the keys there are
   Rows q0(Q, T2(128, 16), stride);
@@ -186,9 +187,9 @@ kernel void nc_ix_score_mma(device bfloat* Q [[buffer(0)]], device const bfloat*
     const auto ix = d.get_multidimensional_index(i);
     const int t = t0 + int(ix[1]), s = s0 + int(ix[0]);
     if (t >= a.T || s > rt[t].y) continue;
-    Sc[(size_t)t * a.ctx + s] = is_same_v<KT, int8_t> ? v[i] * KS[(size_t)rt[0].x * a.ctx + s] : v[i];
+    Sc[(size_t)t * a.ctx + s] = is_same_v<KT, int8_t> ? v[i] * KS[base + int(ix[0])] : v[i];
   }
 }
 #define NC_IXM(N, KT) \
-  template [[host_name(N)]] kernel void nc_ix_score_mma<KT>(device bfloat*, device const bfloat*, device KT*, device float*, constant NcIx&, device const int4*, device const float*, constant int&, uint2, uint);
+  template [[host_name(N)]] kernel void nc_ix_score_mma<KT>(device bfloat*, device const bfloat*, device KT*, device float*, constant NcIx&, device const int4*, device const float*, constant int&, device const int*, uint2, uint);
 NC_IXM("nc_ix_score_mma", float) NC_IXM("nc_ix_score_mma_b16", bfloat) NC_IXM("nc_ix_score_mma_q8", int8_t)

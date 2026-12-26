@@ -28,6 +28,14 @@ struct NcLn { int T, D, ld; float eps; };
 struct NcIx { int T, ldq, ldk, ctx; float wscale; int nh; };  // nh indexer heads (Nano 4, Flash 8)
 struct NcSel { int T, topk, ctx; };
 // Ragged steps: per row int4 {slot, pos, index in its sequence, sequence}; per sequence int4 {first row, rows, slot, 0}.
+// K, V and indexer keys are kept in blocks of kNcBlk positions; blk [slot][ctx / kNcBlk] names the block of each stretch of a
+// slot's positions (kv_pool.h). nc_row: the cache row of a slot's position
+enum { kNcBlk = 256 };
+#ifdef __METAL_VERSION__
+inline size_t nc_row(device const int* blk, int ctx, int slot, int pos) {
+  return (size_t)blk[(size_t)slot * (ctx / kNcBlk) + (uint)pos / kNcBlk] * kNcBlk + (uint)pos % kNcBlk;
+}
+#endif
 // MTP drafter: RMS norm of bf16 / f32 rows into a strided bf16 output; f32 residual updates
 struct NcRms { int T, D, ldx, ldy; float eps; };
 // fused wide-residual write + up to 2 reads (exact: nc_write's then nc_read's arithmetic per element, same thread map)

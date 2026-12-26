@@ -50,7 +50,7 @@ struct Req : srv::Stream {
 // request with the same system prompt and a different question (a document pack: the gateway warms it with "Ready?")
 // resumes there. Invariant: hsnap is a prefix of snap and of toks (a slot is only ever extended from a whole match).
 constexpr int kSnapMinRows = 17;  // NC_SNAP_SYS: the smallest chunk that may end at a system-prompt snapshot
-struct Slot { long long owner = -1; std::vector<int> toks, snap, hsnap; std::vector<char> snapst, hsnapst; double used = 0; };
+struct Slot { Req* req = nullptr; std::vector<int> toks, snap, hsnap; std::vector<char> snapst, hsnapst; double used = 0; };
 
 int main(int argc, char** argv) {
   knob::init(argc, argv, "nc_server");
@@ -78,7 +78,7 @@ int main(int argc, char** argv) {
     if (!pf) { fprintf(stderr, "nc_server: no params.json in %s\n", argv[1]); return 1; }
     std::stringstream ps; ps << pf.rdbuf();
     const json::Value params = json::parse(ps.str());
-    const int cap = (max_ctx + 31) / 32 * 32;
+    int cap = (max_ctx + 31) / 32 * 32;
     const int nslot = max_running;
     // drafting runs while at most NC_DRAFT_SEQS requests decode. Up to 4 (the default) verify steps have at most 8 rows: those stay
     // on the row kernels, so every verify row computes what a one-row decode does and drafted replies equal plain ones. NC_DRAFT_DEPTH=N:
@@ -93,6 +93,12 @@ int main(int argc, char** argv) {
     fprintf(stderr, "nc_server: loaded %.1f GiB in %.0f s; %d slots x %d tokens, %d prefill rows a step (%d with nothing decoding); %.1f GiB allocated (budget %.1f)%s\n",
             m.weight_bytes / 1073741824.0, now() - t0, nslot, cap, pf_rows, pf_idle, g.dev.currentAllocatedSize / 1073741824.0,
             g.dev.recommendedMaxWorkingSetSize / 1073741824.0, m.dsa ? "; DSA indexer on" : "");
+    using Pool = nc::KvPool;
+    if (m.pool.blocks) {
+      cap = std::min(cap, m.pool.blocks * Pool::kPos);
+      fprintf(stderr, "nc_server: K/V memory for all slots together: %d blocks of %d tokens (%.1f GiB)\n", m.pool.blocks, Pool::kPos,
+              m.pool.rows() * m.kv_bytes_per_token() / 1073741824.0);
+    }
     std::vector<Slot> slots(nslot);
     // NC_SNAP_SYS=N (lane nc-spark, 18 Dec; default 4096, 0 = off): a prompt whose leading system prompt (BOS, then
     // [SYSTEM_PROMPT]..[/SYSTEM_PROMPT] blocks) is >= N tokens gets a prefill chunk boundary and a state snapshot at its end,
@@ -110,12 +116,20 @@ int main(int argc, char** argv) {
       const int snap_at = P >= 2 && p[P - 2] == 34 && p[P - 1] == 35 ? P - 2 : P;
       return sys_min > 0 && h >= sys_min && h < snap_at ? h : 0;
     };
+    // how far a request reads before it decodes: its prompt, and after it gave its K/V blocks back, its reply but the last token
+    auto goal = [](const Req* r) { return (int)(r->prompt.size() + std::max<size_t>(r->gen.size(), 1)) - 1; };
+    auto part = [](const Req* r, int pos, int n) {  // n of them from pos on, all in the prompt or all in the reply
+      const int P = (int)r->prompt.size();
+      if (pos >= P) return nc::Model::Seq{r->slot, pos, n, r->gen.data() + pos - P, 1};
+      return nc::Model::Seq{r->slot, pos, n, r->prompt.data() + pos, 1, r->embeds.empty() ? nullptr : r->embeds.data(),
+                            r->eix.empty() ? nullptr : r->eix.data() + pos};
+    };
     // The chunk that ends at the system prompt's end must carry >= kSnapMinRows rows: a shorter one runs on the small-row
     // kernels (Mac: per-pair experts under 17 rows; Spark: GEMV <= 8, grouped experts under 16) where 0.8.0 computed those
     // rows in a larger chunk, a reorder that failed the 8k KV8 KL leg (18 Dec). Such a request gets no snapshot.
-    auto stop_at = [](Req* r, int pos, int snap_at, int P, int budget) {
+    auto stop_at = [&](Req* r, int pos, int snap_at, int P, int budget) {
       if (pos < r->hint && r->hint - pos <= budget && r->hint - pos < kSnapMinRows) r->hint = 0;
-      return pos < r->hint ? r->hint : pos < snap_at ? snap_at : P;
+      return pos < r->hint ? r->hint : pos < snap_at ? snap_at : pos < P ? P : goal(r);
     };
     auto save_hint = [&](Req* r) {  // the system-prompt snapshot, unless this request resumed at or past it
       if (r->hint && (int)r->fed.size() == r->hint && r->cached < r->hint) {
@@ -130,7 +144,10 @@ int main(int argc, char** argv) {
     // order. No starvation: while short requests take the budget, the oldest long request still gets NC_PF_FLOOR rows a
     // round (so it runs at >= NC_PF_FLOOR / prefill_rows of its FIFO speed, and at full speed again once the short ones
     // are through, each within NC_PF_SHORT / (prefill_rows - NC_PF_FLOOR) rounds). NC_PF_SHORT=0: arrival order (0.8.0).
-    const int pf_short = knob::i(KN::NC_PF_SHORT), pf_floor = std::min(knob::i(KN::NC_PF_FLOOR), pf_rows);
+    // With a K/V budget the limit is 8,192: evicted conversations are read again, whole, and when these too went fewest left first,
+    // the longest waited 20 minutes for its turn (simulated, 40 agents whose conversations just fill the budget; now 4).
+    const int pf_short = m.pool.blocks ? knob::i(KN::NC_PF_SHORT, 8192) : knob::i(KN::NC_PF_SHORT);
+    const int pf_floor = std::min(knob::i(KN::NC_PF_FLOOR), pf_rows);
     // NC_PF_TURNS=N (percent; 0 = off: one step for both, as in 0.8.2): while requests decode, prompts are read in steps of their own of
     // up to NC_PF_CHUNK rows, and after each the decode steps get N% of the time before the next. In one step for both, every
     // decoding request waits for 512 prompt rows a token, and prompts are read in small steps (512 rows: 2,550 tok/s, 2,048 rows:
@@ -145,7 +162,7 @@ int main(int argc, char** argv) {
     double owed = 0;
     int share = 0;  // the rows of NC_PF_FLOOR that the oldest long prompt still has to get (take_prefill)
     enum Turn { kBoth, kDecode, kPrompt, kTail };
-    auto left = [](const Req* r) { return (int)r->prompt.size() - (int)r->fed.size(); };
+    auto left = [&](const Req* r) { return goal(r) - (int)r->fed.size(); };
     auto reads = [&](Turn t, const Req* r) { return t == kTail ? left(r) < 17 : t != kDecode; };
     auto whose = [&](const std::vector<srv::Stream*>& streams) {
       bool dec = false, pre = false, tail = false;
@@ -248,6 +265,43 @@ int main(int argc, char** argv) {
       m.hold_hidden(src, (int)held.size());
       held.insert(held.end(), rows.begin(), rows.end());
     };
+    auto settle = [&](int s) {  // before the slot's rows go to other text
+      for (const auto& h : held) if (h.slot == s) { read_held({}); break; }
+    };
+    // ---- NC_KV_GIB: the slots' K/V blocks come from one budget (nc::KvPool), by the core scheduler's rules. A request is admitted
+    // when its prompt and up to ADMIT_RESERVE tokens of its reply fit beside what the running ones may still take. Its prompt gets
+    // its blocks then, its reply as it grows. They come from idle slots; when those have none left, the newest request is preempted:
+    // it goes back to the head of the line and reads its prompt and reply again later. The oldest never is, and cap is no more than
+    // the budget, so there is always one that gets on.
+    const int reserve = (int)knob::strict(KN::ADMIT_RESERVE);
+    const int step_rows = 1 + (mtp_k ? draft_most : 0);  // rows of a request in a decode step
+    // the idle slot to take: the one unused for longest, those with a system prompt's snapshot (a warmed pack) last (NC_SNAP_SYS)
+    auto oldest = [&](bool holds) {
+      int b = -1;
+      auto key = [&](int s) { return std::pair(!slots[s].hsnap.empty(), slots[s].used); };
+      for (int s = 0; s < nslot; s++) if (!slots[s].req && (!holds || m.pool.size[s]) && (b < 0 || key(s) < key(b))) b = s;
+      return b;
+    };
+    auto clear = [&](int s) {
+      settle(s);
+      slots[s].toks.clear(); slots[s].snap.clear(); slots[s].hsnap.clear();
+      m.pool.hold(s, 0);
+    };
+    auto make_room = [&](int s, int npos) {
+      while (!m.pool.grow(s, npos)) { const int v = oldest(true); if (v < 0) return false; clear(v); }
+      return true;
+    };
+    auto fits = [&](const Req* r) {
+      if (!m.pool.blocks) return true;
+      auto need = [&](const Req* q) {
+        return Pool::need(std::min(cap, goal(q) + std::clamp(q->max_tokens - (int)q->gen.size(), 0, reserve) + step_rows));
+      };
+      int n = need(r), have = (int)m.pool.spare.size();
+      for (int s = 0; s < nslot; s++)
+        if (slots[s].req) n += std::max(0, need(slots[s].req) - m.pool.size[s]);
+        else have += m.pool.size[s];
+      return n <= have;
+    };
     const int ls = srv::listen_unix(argv[2], 4, true, "nc_server: socket");  // owner-only (0600), as ds_server (run.sh checks the mode)
     if (ls < 0) return 1;
     fprintf(stderr, "nc_server: listening on %s\n", argv[2]);
@@ -286,32 +340,30 @@ int main(int argc, char** argv) {
       };
       e.admit = [&](srv::Stream& st, const srv::Tok&) {
         Req* r = &static_cast<Req&>(st);
-        int best = -1, best_len = 0, best_kind = 0, lru = -1, lru_pin = -1;  // kind: 0 toks, 1 snap, 2 hsnap
+        int best = -1, best_len = 0, best_kind = 0;  // kind: 0 toks, 1 snap, 2 hsnap
         auto cand = [&](int s, const std::vector<int>& t, int kind) {
           if (!t.empty() && t.size() < r->prompt.size() && (int)t.size() > best_len &&
               std::equal(t.begin(), t.end(), r->prompt.begin())) { best = s; best_len = (int)t.size(); best_kind = kind; }
         };
         for (int s = 0; s < nslot; s++) {
-          if (slots[s].owner != -1) continue;
+          if (slots[s].req) continue;
           cand(s, slots[s].toks, 0);
           cand(s, slots[s].snap, 1);
           cand(s, slots[s].hsnap, 2);
-          // a slot holding a system-prompt snapshot (a warmed pack) is reused last (NC_SNAP_SYS)
-          int& l = slots[s].hsnap.empty() ? lru : lru_pin;
-          if (l < 0 || slots[s].used < slots[l].used) l = s;
         }
-        if (lru < 0) lru = lru_pin;
-        if (best < 0 && lru < 0) return false;
-        const int s = best >= 0 ? best : lru;
-        for (const auto& h : held) if (h.slot == s) { read_held({}); break; }  // before their places go to other rows
-        slots[s].owner = r->id;
+        const int s = best >= 0 ? best : oldest(false);
+        if (s < 0 || !fits(r)) return false;
+        settle(s);
+        slots[s].req = r;
         r->slot = s;
         if (best >= 0 && best_kind == 1) { m.load_state(s, slots[s].snapst); slots[s].toks = slots[s].snap; }
         if (best >= 0 && best_kind == 2) {  // KV past the system prompt is about to be overwritten: the end snapshot goes
           m.load_state(s, slots[s].hsnapst); slots[s].toks = slots[s].hsnap; slots[s].snap.clear();
         }
-        if (best >= 0) { r->fed = slots[s].toks; r->cached = best_len; }
-        else { r->fed.clear(); m.zero_slot(s); slots[s].toks.clear(); slots[s].snap.clear(); slots[s].hsnap.clear(); }
+        if (best >= 0) r->fed = slots[s].toks;
+        else { r->fed.clear(); m.zero_slot(s); clear(s); }
+        if (r->gen.empty()) r->cached = best_len;
+        m.pool.hold(s, goal(r)) || make_room(s, goal(r));  // what the last request had beyond that goes
         return true;
       };
       // MTP: a prefill step for every prompt still prefilling (and the drafter's cache over its rows), else one verify step for
@@ -326,8 +378,7 @@ int main(int argc, char** argv) {
           std::vector<nc::Model::Seq> seqs;
           std::vector<Req*> who;
           take_prefill(pre, turn > kDecode ? pf_chunk : pre.size() < rs.size() ? pf_rows : pf_idle, [&](Req* r, int pos, int n) {
-            seqs.push_back({r->slot, pos, n, r->prompt.data() + pos, 1, r->embeds.empty() ? nullptr : r->embeds.data(),
-                            r->eix.empty() ? nullptr : r->eix.data() + pos});
+            seqs.push_back(part(r, pos, n));
             who.push_back(r);
           });
           const double t1 = now();
@@ -338,22 +389,22 @@ int main(int argc, char** argv) {
           for (size_t j = 0; j < seqs.size(); j++) {
             Req* r = who[j];
             const int pos = seqs[j].pos0, n = seqs[j].n, P = (int)r->prompt.size();
-            r->fed.insert(r->fed.end(), r->prompt.begin() + pos, r->prompt.begin() + pos + n);
+            r->fed.insert(r->fed.end(), seqs[j].tok, seqs[j].tok + n);
             r->t_pf += dt;
             const int snap_at = P >= 2 && r->prompt[P - 2] == 34 && r->prompt[P - 1] == 35 ? P - 2 : P;
             save_hint(r);
             if ((int)r->fed.size() == snap_at) { slots[r->slot].snap = r->fed; m.save_state(r->slot, slots[r->slot].snapst); }
-            int last = 0;
-            if ((int)r->fed.size() == P) {
+            if ((int)r->fed.size() == goal(r)) {
               r->decoding = true;
-              r->t_first = now();
-              if (tok(*r, -1, m.logit_rows() + (size_t)j * V, V)) {  // the next round drafts from the prompt's last row
-                last = r->next;
-                ends.push_back({r->slot, P - 1, last});
+              bool goes_on = true;
+              if (r->gen.empty()) { r->t_first = now(); goes_on = tok(*r, -1, m.logit_rows() + (size_t)j * V, V); }
+              if (goes_on) {  // the next round drafts from the last row
+                ends.push_back({r->slot, pos + n - 1, r->next});
                 src.push_back((int)drows.size() + n - 1);
               }
             }
-            for (int i = 0; i < n; i++) drows.push_back({r->slot, pos + i, pos + i + 1 < P ? r->prompt[pos + i + 1] : last});
+            auto at = [&](int p) { return p < P ? r->prompt[p] : p - P < (int)r->gen.size() ? r->gen[p - P] : 0; };
+            for (int i = 0; i < n; i++) drows.push_back({r->slot, pos + i, at(pos + i + 1)});
           }
           const double t2 = now();
           m.draft(drows, m.fin_rows(0), {(int)drows.size() - 1});  // the drafter's cache over these rows
@@ -483,8 +534,23 @@ int main(int argc, char** argv) {
         hold(rows, src);  // also while too many decode to draft: they draft later, and gaps in the drafter's cache cost drafts
         policy.learn(T, (t3 - t2) * 1e3, kd, kept, (now() - t1) * 1e3);
       };
-      e.round = [&](std::vector<srv::Stream*>& streams, const srv::Tok& tok) {
+      e.round = [&](std::vector<srv::Stream*>& running, const srv::Tok& tok) {
         heat_last.store(now());
+        for (srv::Stream* x : running) {  // K/V blocks for the rows of a decode step
+          const Req* r = static_cast<Req*>(x);
+          while (r->decoding && !r->cancelled && !r->ended && !make_room(r->slot, std::min(cap, (int)r->fed.size() + step_rows))) {
+            Req* v = nullptr;  // the newest
+            for (const Slot& q : slots) if (q.req && (!v || q.req->t_arrive > v->t_arrive)) v = q.req;
+            fprintf(stderr, "nc_server: preempt req %lld at %zu tokens (%zu generated): the K/V budget is used up\n", v->id,
+                    v->fed.size(), v->gen.size());
+            slots[v->slot].req = nullptr;
+            clear(v->slot);
+            v->slot = -1; v->decoding = false; v->fed.clear();
+            tok.requeue(*v);
+          }
+        }
+        std::vector<srv::Stream*> streams;
+        for (srv::Stream* x : running) if (!x->requeued) streams.push_back(x);
         // NC_KEEPALIVE_S (lane ncopt, 19 Dec): a request still prefilling gets {"id", "ka": tokens fed} every N s, so the
         // front end's INFERD_EVENT_TIMEOUT (1,800 s without an engine event) does not abandon a long cold prompt (a 506k
         // prefill took ~3,060 s on a DGX Spark). The front end takes it as an event and passes nothing on.
@@ -545,8 +611,7 @@ int main(int argc, char** argv) {
           if (!r->cancelled && !r->ended && !r->decoding && reads(turn, r)) pre.push_back(r);
         }
         take_prefill(pre, turn > kDecode ? pf_chunk : who.empty() ? pf_idle : pf_rows, [&](Req* r, int pos, int n) {
-          seqs.push_back({r->slot, pos, n, r->prompt.data() + pos, 1, r->embeds.empty() ? nullptr : r->embeds.data(),
-                          r->eix.empty() ? nullptr : r->eix.data() + pos});
+          seqs.push_back(part(r, pos, n));
           who.push_back(r);
         });
         if (seqs.empty()) return;
@@ -560,7 +625,8 @@ int main(int argc, char** argv) {
         std::vector<int> pick(seqs.size(), -1);
         fpick::par_rows(seqs.size(), [&](size_t j) {
           Req* r = who[j];
-          if (r->decoding || r->fed.size() + seqs[j].n == r->prompt.size()) pick[j] = tok.draw(*r, m.logit_rows() + j * V, V);
+          if (r->decoding || (r->gen.empty() && r->fed.size() + seqs[j].n == r->prompt.size()))
+            pick[j] = tok.draw(*r, m.logit_rows() + j * V, V);
         });
         for (size_t j = 0; j < seqs.size(); j++) {
           Req* r = who[j];
@@ -581,8 +647,9 @@ int main(int argc, char** argv) {
             slots[r->slot].snap = r->fed;
             m.save_state(r->slot, slots[r->slot].snapst);
           }
-          if (r->fed.size() == r->prompt.size()) {
+          if ((int)r->fed.size() == goal(r)) {
             r->decoding = true;
+            if (!r->gen.empty()) continue;  // it goes on where it was
             r->t_first = now();
             tok(*r, pick[j], row, V);
           }
@@ -605,13 +672,14 @@ int main(int argc, char** argv) {
       };
       e.release = [&](srv::Stream& st) {
         Req* r = &static_cast<Req&>(st);
-        slots[r->slot].owner = -1;
+        slots[r->slot].req = nullptr;
         slots[r->slot].toks = r->fed;
         slots[r->slot].used = now();
+        m.pool.hold(r->slot, (int)r->fed.size());
       };
       e.drop = [&](srv::Stream& st) {
         Req* r = &static_cast<Req&>(st);
-        slots[r->slot].owner = -1;
+        slots[r->slot].req = nullptr;
         slots[r->slot].toks.clear();
       };
       srv::serve(e, fd, max_out, out_stall);

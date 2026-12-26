@@ -31,6 +31,9 @@ folder holding Mistral's `params.json`) picks. The start is sized to the Mac's M
 allocations (weights 54 GiB, 12 KB of KV and indexer keys a token, 32 MB a slot, a prompt step's scratch, plus room for the
 vision tower): 64 agents x 64k on 256 GB+ Macs, 16 x 64k on 128 GB, fewer where that does not fit; `--agents` / `--context`
 change them.
+With `--kv GiB` (`NC_KV_GIB`) all agents share that much KV memory instead: a request takes blocks of 256 tokens as it grows,
+and `--context` is only the longest one may be. When the budget is used up, idle conversations go first, then the newest
+request is preempted and starts again later: give the conversations of all agents room together, what was evicted is read again.
 Presets: `exact` and `fast` are the same for NemoChonk (its 8-bit KV and indexer caches, `NC_KV8=1` / `NC_IXQ=1|2`, are
 capacity opt-ins that did not pass the formal KL gate; see docs/KNOBS.md).
 

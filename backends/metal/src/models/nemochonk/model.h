@@ -23,7 +23,7 @@
 //   RMS norm of the latent sum, 768 -> 3072; shared expert (3072 -> 4096 -> 3072) on the post-mixer FFN read; one
 //   write of routed + shared.
 // Caches: per slot, per GDP layer a conv state [3][16896] f32 and a state [24][64][128] f32; per attention layer K
-// and V [max_ctx][256] bf16. A step runs ONE sequence (slot) of T rows (prefill chunk or decode).
+// and V [row][256] bf16, a slot's rows in blocks (kv_pool.h). A step runs ONE sequence (slot) of T rows (prefill chunk or decode).
 #pragma once
 #include <algorithm>
 #include <cmath>
@@ -44,6 +44,7 @@
 #include "../../core/json.h"
 #include "../../ops/linear.h"  // MlxGemmParams
 #include "args.h"
+#include "kv_pool.h"
 
 namespace nc {
 
@@ -241,7 +242,7 @@ struct Model {
     return (size_t)nAc * (2 * (kv8 ? cfg.Dh + 4 : cfg.Dh * 2) + (dsa ? (ixq == 0 ? 512 : ixq == 1 ? 256 : 132) : 0));
   }
   bool dsa = false;  // max_ctx > topk: the indexer runs (its key cache is written on every step)
-  std::vector<id<MTLBuffer>> ixk;  // per attention layer: [slot][max_ctx][128] f32
+  std::vector<id<MTLBuffer>> ixk;  // per attention layer: [row][128] f32
   id<MTLBuffer> ixln, ixqo, ixkwo, ixsc, ixidx, ixcnt;
   std::vector<Layer> Ls;
   id<MTLBuffer> embed, head, fnorm_w;
@@ -249,7 +250,9 @@ struct Model {
   int nG = 0, nA = 0;
   // caches
   std::vector<id<MTLBuffer>> cst, sst;  // per GDP layer: [slot][3][C] f32, [slot][24][64][128] f32
-  std::vector<id<MTLBuffer>> kc, vc;    // per attention layer: [slot][max_ctx][256] bf16
+  std::vector<id<MTLBuffer>> kc, vc;    // per attention layer: [row][256] bf16
+  KvPool pool;                          // which rows a slot has: buffer 12 of the kernels that use them is its table
+  id<MTLBuffer> kvblk;
   // scratch
   id<MTLBuffer> S, xn, sc, fn, P, CV, Qn, Kn, Bt, G, O, go, ao, u0, u1, ffh, rl, idx, wt, lat, eh, ye, lat2, lhs, iota,
       fin, logits, toks, dummy, rtab, stab, otab, fout, imap, imgb, xplan, zeros, moffs, mperm, minv, mxs, mpart, mgrp, margs, apart;
@@ -287,8 +290,8 @@ struct Model {
 
   Model(Gpu& g, const std::string& dir, const json::Value& params, int max_tokens, int n_slots, int max_ctx, int max_out,
         bool with_mtp = false)
-      : g(g), cfg(params), max_tokens(max_tokens), n_slots(n_slots), max_ctx((max_ctx + 31) / 32 * 32), max_out(max_out),
-        max_seqs(n_slots) {
+      : g(g), cfg(params), max_tokens(max_tokens), n_slots(n_slots), max_ctx(KvPool::need(max_ctx) * KvPool::kPos),
+        max_out(max_out), max_seqs(n_slots) {
     Tensors ts(dir);
     @autoreleasepool {  // load() leaves autoreleased references: a matrix that blk_init replaces would stay allocated until the
       load_all(ts);     // caller's pool drains, in nc_server never (1.6 GiB with NC_BLK=1)
@@ -393,20 +396,24 @@ struct Model {
     const size_t C = cfg.convC();
     dsa = max_ctx > cfg.topk;
     const int nAc = nA + (has_mtp ? 1 : 0);
+    kvblk = bufb((size_t)n_slots * (max_ctx / KvPool::kPos) * 4);
+    const double budget = knob::strictf(KN::NC_KV_GIB) * 1073741824.0 / (kv_bytes_per_token() * KvPool::kPos);
+    pool.init(n_slots, max_ctx, (int)std::ceil(budget), (int*)kvblk.contents);
+    const size_t rows = pool.rows();
     if (dsa)
       for (int i = 0; i < nAc; i++) {
-        ixk.push_back(bufb((size_t)n_slots * max_ctx * 128 * (ixq == 0 ? 4 : ixq == 1 ? 2 : 1)));
-        ixs.push_back(bufb(ixq == 2 ? (size_t)n_slots * max_ctx * 4 : 16));
+        ixk.push_back(bufb(rows * 128 * (ixq == 0 ? 4 : ixq == 1 ? 2 : 1)));
+        ixs.push_back(bufb(ixq == 2 ? rows * 4 : 16));
       }
     for (int i = 0; i < nG; i++) {
       cst.push_back(bufb((size_t)n_slots * 3 * C * 4));
       sst.push_back(bufb((size_t)n_slots * cfg.gH * cfg.dv * cfg.dk * 4));
     }
     for (int i = 0; i < nAc; i++) {
-      kc.push_back(bufb((size_t)n_slots * max_ctx * cfg.Dh * (kv8 ? 1 : 2)));
-      vc.push_back(bufb((size_t)n_slots * max_ctx * cfg.Dh * (kv8 ? 1 : 2)));
-      ksc.push_back(bufb(kv8 ? (size_t)n_slots * max_ctx * 4 : 16));
-      vsc.push_back(bufb(kv8 ? (size_t)n_slots * max_ctx * 4 : 16));
+      kc.push_back(bufb(rows * cfg.Dh * (kv8 ? 1 : 2)));
+      vc.push_back(bufb(rows * cfg.Dh * (kv8 ? 1 : 2)));
+      ksc.push_back(bufb(kv8 ? rows * 4 : 16));
+      vsc.push_back(bufb(kv8 ? rows * 4 : 16));
     }
   }
   size_t gdp_slot_bytes() const { return (size_t)3 * cfg.convC() * 4 + (size_t)cfg.gH * cfg.dv * cfg.dk * 4; }
@@ -725,7 +732,7 @@ struct Model {
       const NcAtt a{n, max_ctx, y.np, C, cfg.topk, 1.f / std::sqrt((float)cfg.Dh)};
       e.k(nm[sel][kv8]).buf(0, BufRef(P, (size_t)r0 * y.np * 2)).buf(1, kc[y.aidx]).buf(2, vc[y.aidx]).buf(3, apart).args(4, a)
           .buf(5, sel ? BufRef(ixidx, (size_t)r0 * cfg.topk * 4) : BufRef(dummy)).buf(6, sel ? BufRef(ixcnt, (size_t)r0 * 4) : BufRef(dummy))
-          .buf(7, BufRef(rtab, (size_t)r0 * 16)).buf(8, ksc[y.aidx]).buf(9, vsc[y.aidx]);
+          .buf(7, BufRef(rtab, (size_t)r0 * 16)).buf(8, ksc[y.aidx]).buf(9, vsc[y.aidx]).buf(12, kvblk);
       e.groups(MTLSizeMake(C, n, 1), MTLSizeMake(128, 1, 1));
       e.k("nc_att_join").buf(0, apart).buf(1, BufRef(ao, (size_t)r0 * cfg.H * cfg.Dh * 2)).args(2, a);
       e.groups(MTLSizeMake(4, n, 1), MTLSizeMake(256, 1, 1));
@@ -742,7 +749,8 @@ struct Model {
     const bool tile = ix_tile && p.n > 1;  // NC_IX_TILE: each key read once per 16 rows (same per-(row, key) code)
     a.T = p.n;
     e.k(nm[p.mma ? 2 : tile ? 1 : 0][ixq]).buf(0, BufRef(ixqo, (size_t)p.r0 * a.ldq * 2)).buf(1, BufRef(ixkwo, (size_t)p.r0 * a.ldk * 2))
-        .buf(2, ixk[y.aidx]).buf(3, BufRef(ixsc, (size_t)p.r0 * a.ctx * 4)).args(4, a).buf(5, BufRef(rtab, (size_t)p.r0 * 16)).buf(6, ixs[y.aidx]).args(7, p.keys);
+        .buf(2, ixk[y.aidx]).buf(3, BufRef(ixsc, (size_t)p.r0 * a.ctx * 4)).args(4, a).buf(5, BufRef(rtab, (size_t)p.r0 * 16))
+        .buf(6, ixs[y.aidx]).args(7, p.keys).buf(12, kvblk);
     if (p.mma) e.groups(MTLSizeMake((p.keys + 127) / 128, (p.n + 15) / 16, 1), MTLSizeMake(128, 1, 1));
     else e.groups(MTLSizeMake((p.keys + 7) / 8, tile ? (p.n + 15) / 16 : p.n, 1), MTLSizeMake(256, 1, 1));
   }
@@ -765,13 +773,13 @@ struct Model {
     id<MTLBuffer> k = kc[y.aidx], v = vc[y.aidx];
     NcKv kv{T, Dh, max_ctx, N, cfg.H * Dh, cfg.H * Dh + Dh};
     id<MTLBuffer> ks = ksc[y.aidx], vs = vsc[y.aidx];
-    e.k(kv8 ? "nc_kv_store_q8" : "nc_kv_store").buf(0, P).buf(1, k).buf(2, v).args(3, kv).buf(4, rtab).buf(5, ks).buf(6, vs);
+    e.k(kv8 ? "nc_kv_store_q8" : "nc_kv_store").buf(0, P).buf(1, k).buf(2, v).args(3, kv).buf(4, rtab).buf(5, ks).buf(6, vs).buf(12, kvblk);
     e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(Dh, 1, 1));
     NcAttn a{T, cfg.H, Dh, max_ctx, N, 1.f / std::sqrt((float)Dh)};
     if (dsa) {  // the indexer's keys for these rows (every step), then the selection when a row has > topk keys
       NcIx ix{T, cfg.ixH * 128, ixr, max_ctx, 1.f / std::sqrt(128.f) / std::sqrt((float)cfg.ixH), cfg.ixH};
       e.par().k(ixq == 0 ? "nc_ix_k" : ixq == 1 ? "nc_ix_k_b16" : "nc_ix_k_q8").buf(0, ixkwo).buf(1, y.ixkn_w).buf(2, y.ixkn_b)
-          .buf(3, ixk[y.aidx]).args(4, ix).buf(5, rtab).buf(6, ixs[y.aidx]);
+          .buf(3, ixk[y.aidx]).args(4, ix).buf(5, rtab).buf(6, ixs[y.aidx]).buf(12, kvblk);
       e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(128, 1, 1));
       T = ix.T = std::min(T, Tq);
       if (far) {
@@ -780,7 +788,7 @@ struct Model {
         if (ix_parts.empty()) ix_scores(e, y, ix, {0, T, maxn, false});
         for (const IxPart& p : ix_parts) ix_scores(e, y, ix, p);
         NcSel sl{T, cfg.topk, max_ctx};
-        e.k(ix_radix ? "nc_ix_topk_radix" : "nc_ix_topk").buf(0, ixsc).buf(1, ixidx).buf(2, ixcnt).args(3, sl).buf(4, rtab);
+        e.k(ix_radix ? "nc_ix_topk_radix" : "nc_ix_topk").buf(0, ixsc).buf(1, ixidx).buf(2, ixcnt).args(3, sl).buf(4, rtab).buf(12, kvblk);
         e.groups(MTLSizeMake(T, 1, 1), MTLSizeMake(1024, 1, 1));
         if (att_chunk) {
           attn_chunks(e, y, T, cfg.topk, true);
@@ -804,7 +812,7 @@ struct Model {
     T = std::min(T, Tq);
     if (att_chunk && maxn <= 2048) attn_chunks(e, y, T, maxn, false);
     else {
-      e.k(kv8 ? "nc_attn_q8" : "nc_attn").buf(0, P).buf(1, k).buf(2, v).buf(3, ao).args(4, a).buf(5, rtab).buf(6, ks).buf(7, vs);
+      e.k(kv8 ? "nc_attn_q8" : "nc_attn").buf(0, P).buf(1, k).buf(2, v).buf(3, ao).args(4, a).buf(5, rtab).buf(6, ks).buf(7, vs).buf(12, kvblk);
       e.groups(MTLSizeMake(T, cfg.H, 1), MTLSizeMake(256, 1, 1));
     }
     lin(e, ao, y.Wo, u0, T, cfg.D, cfg.H * Dh, false, 0, &y.qWo);
@@ -1116,7 +1124,7 @@ struct Model {
     short_seqs = (int)(std::find_if(seqs.begin(), seqs.end(), [](const Seq& q) { return q.n > kStepRows; }) - seqs.begin());
     for (size_t si = 0; si < seqs.size(); si++) {
       const Seq& q = seqs[si];
-      if (q.slot >= n_slots || q.pos0 + q.n > max_ctx || q.out > q.n || q.n < 1) {
+      if (q.slot >= n_slots || q.pos0 + q.n > max_ctx || q.out > q.n || q.n < 1 || !pool.grow(q.slot, q.pos0 + q.n)) {
         fprintf(stderr, "nemochonk: bad step sequence (slot %d, pos0 %d, n %d)\n", q.slot, q.pos0, q.n);
         exit(1);
       }
@@ -1441,6 +1449,8 @@ struct Model {
     for (int i : outs) is_out[i] = 1;
     for (int i = 0; i < n; i++) if (!is_out[i]) ord.push_back(i);
     for (int i = 0; i < n; i++) { const DRow& r = rows[ord[i]]; rt.insert(rt.end(), {r.slot, r.pos, i, 0}); tk[i] = r.tok; }
+    for (const DRow& r : rows)
+      if (!pool.grow(r.slot, r.pos + 1)) { fprintf(stderr, "nemochonk: no K/V block for slot %d, position %d\n", r.slot, r.pos); exit(1); }
     memcpy(rtab.contents, rt.data(), rt.size() * 4);
     const int* tok = tk.data();
     int maxn = 0;
@@ -1549,21 +1559,6 @@ struct Model {
     for (int i = 0; i < nG; i++) {
       memcpy((char*)cst[i].contents + (size_t)s * cb, o, cb); o += cb;
       memcpy((char*)sst[i].contents + (size_t)s * sb, o, sb); o += sb;
-    }
-  }
-  void copy_slot(int src, int dst, int n_pos) {  // GDP states and the first n_pos K/V rows
-    if (spec_depth && npend[src]) { fprintf(stderr, "nemochonk: slot %d copied with drafts to replay\n", src); exit(1); }
-    if (spec_depth) npend[dst] = 0;
-    const size_t C = cfg.convC(), ssz = (size_t)cfg.gH * cfg.dv * cfg.dk * 4, kv = (size_t)max_ctx * cfg.Dh * 2;
-    for (int i = 0; i < nG; i++) {
-      memcpy((char*)cst[i].contents + (size_t)dst * 3 * C * 4, (char*)cst[i].contents + (size_t)src * 3 * C * 4, 3 * C * 4);
-      memcpy((char*)sst[i].contents + (size_t)dst * ssz, (char*)sst[i].contents + (size_t)src * ssz, ssz);
-    }
-    for (size_t i = 0; i < ixk.size(); i++)
-      memcpy((char*)ixk[i].contents + (size_t)dst * max_ctx * 512, (char*)ixk[i].contents + (size_t)src * max_ctx * 512, (size_t)n_pos * 512);
-    for (int i = 0; i < nA; i++) {
-      memcpy((char*)kc[i].contents + dst * kv, (char*)kc[i].contents + src * kv, (size_t)n_pos * cfg.Dh * 2);
-      memcpy((char*)vc[i].contents + dst * kv, (char*)vc[i].contents + src * kv, (size_t)n_pos * cfg.Dh * 2);
     }
   }
 };

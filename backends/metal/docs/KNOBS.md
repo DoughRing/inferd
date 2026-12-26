@@ -1,6 +1,6 @@
 # inferd knobs
 
-Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 714 knobs: 59 same-bits, 129 bit-changing, 288 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 90 experimental, 148 tooling.
+Generated from the knob registry (`engine/src/core/config.h`) by `build/registry_test --markdown`; do not edit by hand (`tools/knob_lint.py` fails when this file is stale). 715 knobs: 59 same-bits, 129 bit-changing, 289 bit-changing? (not proven same-bits: the gate treats them as bit-changing), 90 experimental, 148 tooling.
 
 Values are those after the preset layer and before any model rule; `*` = the default has a model / machine / launch rule (see the doc). `--knobs` (or `INFERD_KNOBS=1`) prints the same table from a binary; `--print-config` prints the values a loaded server resolved.
 
@@ -452,14 +452,14 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `NC_XMMA_MT` | bit-changing? | all | 4 | 4 | 4 | 4 | NemoChonk (Spark): k_xmma tiles of 16 x N pairs of one expert (1, 2 or 4); each dequantised weight slice serves N row groups; every row's mma sequence unchanged |
 | `NC_ATTN_HG` | bit-changing? | all | 4 | 4 | 4 | 4 | NemoChonk (Spark): query heads per attention block; each K/V row is read once per group, bit-identical (1 = one head per block) |
 | `NC_SNAP_SYS` | bit-changing? | all | 4096 | 4096 | 4096 | 4096 | nc_server (NemoChonk): a leading system prompt of >= N tokens gets a prefill chunk boundary and a state snapshot at its end, so a prompt with the same system prompt and a different question (a document pack after its warm) resumes there; slots holding one are reused last; no snapshot when the chunk ... |
-| `NC_PF_SHORT` | bit-changing? | all | 32768 | 32768 | 32768 | 32768 | nc_server (NemoChonk): requests with at most N prompt tokens left to prefill take a round's prefill budget first, fewest left first; longer ones follow in arrival order (host only: same bits per request; one request alone is unchanged). 0 = arrival order for all (0.8.0) |
+| `NC_PF_SHORT` | bit-changing? | all | 32768 | 32768 | 32768 | 32768 | nc_server (NemoChonk): requests with at most N prompt tokens left to prefill take a round's prefill budget first, fewest left first; longer ones follow in arrival order (host only: same bits per request; one request alone is unchanged). 0 = arrival order for all (0.8.0). With NC_KV_GIB the default i... |
 | `NC_PF_IDLE` | bit-changing? | all | -1* | -1* | -1* | -1* | nc_server (NemoChonk): prefill rows in a round with no request decoding (larger chunks read the routed experts' weights fewer times; rows compute the same in any chunk size); 0 = prefill_rows. 8192 costs ~5.7 GiB more scratch on Nano (59.5 -> 65.2 GiB allocated) for +7-10% served prefill on a Mac St... |
 | `NC_PF_FLOOR` | bit-changing? | all | 128 | 128 | 128 | 128 | nc_server (NemoChonk), NC_PF_SHORT: the oldest longer prefill still gets this many rows a round while short ones go first (no starvation); under NC_PF_TURNS the same share of all prompt steps, in whole prefill_rows (128 of 512: 512 rows of every step of 2,048, of every second one of 1,024) |
 | `NC_PF_CHUNK` | bit-changing? | all | 2048 | 2048 | 2048 | 2048 | nc_server (NemoChonk), NC_PF_TURNS: prompt rows a step while requests decode (at least prefill_rows, at most NC_PF_IDLE). 1024 instead of 2048: longest pause of a reply 0.75 -> 0.46 s, that prompt's first token 11.3 -> 12.7 s |
 | `NC_KEEPALIVE_S` | bit-changing? | all | 30 | 30 | 30 | 30 | nc_server (NemoChonk): a request still prefilling gets a keepalive event every N s, so the front end's INFERD_EVENT_TIMEOUT never abandons a long cold prompt; 0 = none (0.8.0) |
 | `NC_EARLY_COMMIT` | bit-changing? | all | 1 | 1 | 1 | 1 | NemoChonk (Mac): a step goes to the GPU in three parts while the CPU encodes it (the first block, the next seven, the rest), and the command buffers of the later parts do not retain what they bind; same bits; 0 = one command buffer a step |
 
-## ops (50)
+## ops (51)
 
 | knob | landing | models | default | exact | fast | legacy | doc |
 |---|---|---|---|---|---|---|---|
@@ -513,6 +513,7 @@ Everything not listed here is the same under `exact`, `fast`, `legacy` and `ane`
 | `MTP_TAPES` | bit-changing? | flash-next, qwen4-35b | 1* | 1* | 1* | 1* | Qwen4-35B-A3B MTP head: GDN rollback tapes sized for the verify rows a step can carry (max_seqs x block) instead of every prefill row (~1 GiB at 1,024 rows); 0 = every prefill row, as 0.8.0. Before cd68918 (BatchState carries io.spec_end) it produced degenerate replies with 2+ sequences (rc.1 / rc.2... |
 | `PRETOUCH` | same-bits | all | 0 | 0 | 0 | 0 | touch every page of each GPU buffer when it is allocated (it is zero then): the whole footprint is physical at load, so a server that does not fit fails at load rather than at its first step, when the untouched KV pool and scratch are first backed (GLM-5.3-Flash, 256 GB Studio, 23 Nov: free fell 30 ... |
 | `INFERD_KNOBS` | same-bits | all | 0 | 0 | 0 | 0 | 1 (or --knobs): print the knob table (class, landing class, models, default, exact / fast / legacy / ane values, resolved value) after the preset layer, then exit; no model is loaded |
+| `NC_KV_GIB` | bit-changing? | all | 0 | 0 | 0 | 0 | NemoChonk (Mac): GiB of K / V and indexer keys for all slots together, in blocks of 256 tokens that a request takes as it grows; max_ctx is then only the longest a request may be. A request starts when its prompt and ADMIT_RESERVE tokens of its reply fit beside the running ones; idle slots give thei... |
 
 ## debug (48)
 

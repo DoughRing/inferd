@@ -199,16 +199,26 @@ check "relative paths are the caller's" eval '[[ $(line "model     ") == "$T/my 
 out=$(INFERD_RAM_GB=64 MODEL=$T/mydraft $R start --port $P1 --dry-run 2>&1)
 check "MODEL from the environment when --model is absent" eval '[[ $(line "model     ") == $T/mydraft ]]'
 
-# NemoChonk (nc_server): agents x context sized from the allocation fit and the rows of a prompt step (NC_PF_IDLE)
+# NemoChonk (nc_server): agents x context sized from the allocation fit and the rows of a prompt step (NC_PF_IDLE), or one K / V budget for all agents
 mkdir -p $T/nemo; print '{"dim": 3072, "n_layers": 72, "hybrid_layer_pattern": "M-", "gdp": {}}' > $T/nemo/params.json
 out=$(INFERD_RAM_GB=256 $R start --port $P1 --model $T/nemo --dry-run 2>&1)
-check "NemoChonk on 256 GB: 64 agents x 65536" eval '[[ $(line "engine    ") == *" ./build/nc_server $T/nemo $SOCK1 64 65536 512 0" ]] && has "115.2 of 224.0 GiB estimated"'
+check "NemoChonk on 256 GB: 64 agents x 65536" eval '[[ $(line "engine    ") == *" ./build/nc_server $T/nemo $SOCK1 64 65536 512 0" ]] && has "115.2 of 224.0 GiB estimated" && [[ $out != *NC_KV_GIB* && $out != *"needs about"* ]]'
 out=$(INFERD_RAM_GB=128 $R start --port $P1 --model $T/nemo --dry-run 2>&1)
 check "... on 128 GB 16, with fewer rows a step" eval '[[ $(line "engine    ") == *" 16 65536 512 0" ]] && has "73.9 of 96.0 GiB estimated"'
 out=$(INFERD_RAM_GB=256 INFERD_METAL_GIB=112 $R start --port $P1 --model $T/nemo --dry-run 2>&1)
 check "... 32 agents where 64 fit only without those rows" eval '[[ $(line "engine    ") == *" 32 65536 512 0" ]] && has "90.2 of 112 GiB estimated"'
 out=$(INFERD_RAM_GB=256 INFERD_METAL_GIB=112 NC_PF_IDLE=512 $R start --port $P1 --model $T/nemo --dry-run 2>&1)
 check "... and 64 with NC_PF_IDLE=512" eval '[[ $(line "engine    ") == *" 64 65536 512 0" ]] && has "110.4 of 112 GiB estimated"'
+out=$(INFERD_RAM_GB=256 $R start --port $P1 --model $T/nemo --agents 128 --context 262144 --dry-run 2>&1)
+check "... 128 x 262144 do not fit as whole contexts" eval 'has "needs about" && has "lower --agents or --context"'
+out=$(INFERD_RAM_GB=256 $R start --port $P1 --model $T/nemo --agents 128 --context 262144 --kv 40 --dry-run 2>&1)
+check "... and do with --kv 40" eval '[[ $(line "engine    ") == *" NC_KV_GIB=40 ./build/nc_server $T/nemo $SOCK1 128 262144 512 0" ]] && has "40 GiB of K / V for all agents" && [[ $out != *"needs about"* ]]'
+out=$(INFERD_RAM_GB=256 $R start --port $P1 --model $T/nemo --kv 200 --agents 256 --context 262144 --dry-run 2>&1)
+check "a --kv over the budget says so" eval 'has "200 GiB of K / V for all agents, needs about" && has "lower --kv, --agents or --context"'
+out=$(INFERD_RAM_GB=256 $R start --port $P1 --model $T/nemo --kv-min 8 --kv-max 64 --dry-run 2>&1)
+check "--kv-min is for the other models: no budget" eval '[[ $(line "engine    ") == *" ./build/nc_server $T/nemo $SOCK1 64 65536 512 0" && $out != *NC_KV_GIB* ]]'
+out=$(INFERD_RAM_GB=256 $R start --port $P1 --model $T/nemo --kv 2 --context 1048576 --dry-run 2>&1)
+check "a --kv under one context says so" eval 'has "--kv 2 holds 174" && has "fewer than one --context 1048576"'
 
 # --- errors (a start that cannot work stops before anything runs)
 # (the error checks pin the memory: a small CI runner, 14 GB, would otherwise stop at "27b needs 32 GB" first)

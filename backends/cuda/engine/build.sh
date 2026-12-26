@@ -10,11 +10,11 @@ NVFLAGS="-O3 -std=c++17 -arch=sm_121a --expt-relaxed-constexpr --expt-extended-l
   -I$CUTLASS/include -I$CUTLASS/tools/util/include -DNDEBUG -Xcompiler=-fno-strict-aliasing \
   -diag-suppress 20012,177,550,186"
 # Rebuild rule (19 Dec, refactor lane): an object is rebuilt unless <obj>.key holds the md5 of what built it: the nvcc
-# flags, the source and every header under src/ and tools/ (and the Mac core headers nc_server / nc_check include).
+# flags, the source and every header under src/ and tools/ (and the Mac headers nc_model, nc_server and nc_check include).
 # Content, not mtimes: rsync -a keeps old mtimes, so a synced .cu older than its object was silently not rebuilt; the
 # ink and ds paths also ignored .cuh headers. A failed compile removes the object, so a stale one can never be linked
 # (before, `$(obj x | tail -1)` swallowed nvcc's exit status and linked the old object).
-HKEY=$( { find src tools ../../metal/src/core \( -name '*.h' -o -name '*.cuh' \) 2>/dev/null | LC_ALL=C sort | xargs cat; } | md5sum | cut -c1-32)
+HKEY=$( { find src tools ../../metal/src/core ../../metal/src/models/nemochonk \( -name '*.h' -o -name '*.cuh' \) 2>/dev/null | LC_ALL=C sort | xargs cat; } | md5sum | cut -c1-32)
 cobj() {  # cobj <obj> <src> [nvcc flags...]: compile <src> into <obj> when its key changed; prints <obj>
   local o=$1 src=$2; shift 2
   local k=$( { echo "$NVFLAGS $*"; echo $HKEY; cat $src; } | md5sum | cut -c1-32)

@@ -58,6 +58,12 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 - **NemoChonk: drafts copied from earlier in the request** (`NC_DRAFT_COPY=1`, off by default, MTP head on): when a request's last 8 tokens stood
   earlier in it, the up to 7 tokens that followed there are its drafts, if they are worth more than the MTP head's. Flash-Next's path does the same. Mac
   Studio M5 Ultra, 64 GPU cores, code sent back with a name changed, 1 / 4 / 16 / 64 agents: 145 -> 216, 254 -> 377, 576 -> 864, 1098 -> 1327 tok/s.
+- **NemoChonk on the Mac: one KV budget for all agents** (`run.sh start --kv GiB`, `NC_KV_GIB`; off by default): `nc_server` kept
+  `--context` tokens of KV memory for every agent, used or not: 48 GiB for 64 agents x 65,536, 384 GiB for 128 x 262,144. With a
+  budget requests take blocks of 256 tokens as they grow, and `--context` is only the longest one may be: 128 agents with
+  contexts up to 262,144 start in 109 GiB with `--kv 40`. A request starts when its prompt fits; idle conversations give their
+  memory back first, then the newest request is preempted and starts again later. Replies are the same bit for bit, except after a
+  text had to be read again: a reply that was written token by token is then read in larger steps, which round otherwise.
 
 ### Changed
 - **NemoChonk with the MTP head: the drafter computes a row only as far as it is used** (Mac): rows that give no draft, all of a prompt's but
