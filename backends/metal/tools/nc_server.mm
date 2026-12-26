@@ -40,6 +40,8 @@ struct Req : srv::Stream {
   int cycles = 0, emitted = 0;  // MTP: rounds with drafts and the tokens out of them; by depth: drafts that were verified, that stayed
   std::array<int, nc::DraftPolicy::kMax> reach{}, acc{};
   double t_draft = 0, t_verify = 0;
+  CopyIndex copy;  // NC_DRAFT_COPY: where its 8-token runs last stood; drafts copied from there, and how many stayed
+  int copied = 0, copy_kept = 0;
 };
 // toks: what the slot's live state holds; snap / snapst: the state at the last prompt's end (a follow-up turn whose
 // template re-renders the reply differently from the generated tokens resumes there)
@@ -82,10 +84,12 @@ int main(int argc, char** argv) {
     // on the row kernels, so every verify row computes what a one-row decode does and drafted replies equal plain ones. NC_DRAFT_DEPTH=N:
     // up to N drafts each, as many as they are worth (nc::DraftPolicy); 0: mtp_depth each. What a request keeps of a draft takes 2.9 MB
     const int draft_req = std::max(knob::i(KN::NC_DRAFT_SEQS), 1), draft_seqs = std::min(max_running, draft_req);
-    const int draft_depth = std::clamp(knob::i(KN::NC_DRAFT_DEPTH), 0, nc::DraftPolicy::kMax), draft_most = draft_depth ? draft_depth : mtp_k;
+    const int draft_depth = std::clamp(knob::i(KN::NC_DRAFT_DEPTH), 0, nc::DraftPolicy::kMax), depth = draft_depth ? draft_depth : mtp_k;
+    const bool draft_copy = knob::on(KN::NC_DRAFT_COPY);  // drafts copied from earlier in the request, up to kMax
+    const int draft_most = draft_copy ? nc::DraftPolicy::kMax : depth;
     const int draft_rows = std::min(draft_seqs * (draft_most + 1), draft_req > 4 ? nc::Model::kVerifyRows : 8);
     nc::Model m(g, argv[1], params, pf_idle + std::max(max_running, draft_rows), nslot, cap, std::max(max_running, draft_rows), mtp_k > 0);
-    if (mtp_k) { m.enable_spec(draft_rows, draft_most); fprintf(stderr, "nc_server: MTP drafter on, %s%d drafts each for up to %d decoding requests (greedy and sampled)\n", draft_depth ? "up to " : "", draft_most, draft_seqs); }
+    if (mtp_k) { m.enable_spec(draft_rows, draft_most); fprintf(stderr, "nc_server: MTP drafter on, %s%d drafts each for up to %d decoding requests (greedy and sampled)%s\n", draft_depth ? "up to " : "", depth, draft_seqs, draft_copy ? "; copied drafts on" : ""); }
     fprintf(stderr, "nc_server: loaded %.1f GiB in %.0f s; %d slots x %d tokens, %d prefill rows a step (%d with nothing decoding); %.1f GiB allocated (budget %.1f)%s\n",
             m.weight_bytes / 1073741824.0, now() - t0, nslot, cap, pf_rows, pf_idle, g.dev.currentAllocatedSize / 1073741824.0,
             g.dev.recommendedMaxWorkingSetSize / 1073741824.0, m.dsa ? "; DSA indexer on" : "");
@@ -232,7 +236,7 @@ int main(int argc, char** argv) {
     // next drafts, so its cache has no gaps after rounds without drafts.
     std::vector<nc::Model::DRow> held;
     const size_t max_held = std::min(1024, m.max_tokens);  // rows
-    nc::DraftPolicy policy(draft_seqs, draft_most, draft_rows, draft_depth || draft_req > 4 ? 0 : mtp_k);
+    nc::DraftPolicy policy(draft_seqs, depth, draft_rows, draft_depth || draft_req > 4 || draft_copy ? 0 : mtp_k);
     auto read_held = [&](const std::vector<int>& outs) {  // outs: the rows to draft from
       if (held.empty()) return;
       m.draft(held, m.mhin_buf(), outs.empty() ? std::vector<int>{(int)held.size() - 1} : outs);
@@ -367,14 +371,33 @@ int main(int argc, char** argv) {
         for (int b = 0; b < B; b++) room[b] = std::min(cap - (int)dec[b]->fed.size(), dec[b]->max_tokens - (int)dec[b]->gen.size()) - 1;
         const double t1 = now();
         double drafting = 0;
-        if (policy.begin(room)) {
+        bool drafter = policy.begin(room);
+        if (draft_copy && B <= draft_seqs) {  // a request whose last 8 tokens stood earlier in it: what followed there, if it is worth more
+          std::vector<std::vector<int>> copy(B);
+          std::vector<int> match(B, 0);
+          fpick::par_rows((size_t)B, [&](size_t b) {
+            Req* r = dec[b];
+            if (room[b] < 1) return;
+            r->fed.push_back(r->next);
+            r->copy.ng = 8;
+            r->copy.propose(r->fed, (int)r->fed.size() - 1, std::min(room[b], nc::DraftPolicy::kMax), copy[b], match[b]);
+            r->fed.pop_back();
+            // an image's rows have ids of their own (V and up), which are no tokens: a copy ends before them
+            copy[b].erase(std::find_if(copy[b].begin(), copy[b].end(), [&](int t) { return t >= V; }), copy[b].end());
+          });
+          int own = B;
+          for (int b = 0; b < B; b++)
+            if (!copy[b].empty() && policy.copy(b, (int)copy[b].size(), match[b])) { std::copy(copy[b].begin(), copy[b].end(), d[b].begin()); own--; }
+          drafter = drafter && own && (own == B || policy.pays(own));
+        }
+        if (drafter) {
           // one drafter pass a depth over the requests that go so deep: first over the rows it has not read yet, whose newest give
           // each request's first draft, then each on its own last hidden (mh_buf)
           std::vector<int> bi, outs, newest(nslot, -1);
           for (size_t i = 0; i < held.size(); i++) newest[held[i].slot] = (int)i;
           for (int b = 0; b < B; b++) {
             const int i = newest[dec[b]->slot];
-            if (i < 0 || held[i].pos != (int)dec[b]->fed.size() - 1 || room[b] < 1) continue;
+            if (i < 0 || held[i].pos != (int)dec[b]->fed.size() - 1 || room[b] < 1 || policy.match[b]) continue;
             bi.push_back(b); outs.push_back(i);
           }
           const bool even = held.size() <= (size_t)(B + draft_rows);  // no backlog
@@ -398,9 +421,9 @@ int main(int argc, char** argv) {
             for (size_t i = 0; i < bi.size(); i++) { d[bi[i]][j] = got[i].id; hrow[bi[i]] = (int)i; policy.add(bi[i], got[i].p); }
             policy.passed((int)bi.size(), (now() - t) * 1e3, j || even);
           }
-          kd = policy.rows();
-          drafting = now() - t1;
         }
+        kd = policy.rows();
+        drafting = now() - t1;
         std::vector<nc::Model::Seq> seqs;
         std::vector<std::array<int, nc::DraftPolicy::kMax + 1>> rowtok(B), y(B);
         std::vector<int> r0(B), ny(B), kept(B);
@@ -444,7 +467,8 @@ int main(int argc, char** argv) {
           }
           if (k < kd[b]) undo.push_back({r->slot, r0[b] + k});
           kept[b] = k;
-          if (kd[b]) {
+          if (policy.match[b]) { r->copied += kd[b]; r->copy_kept += k; }
+          else if (kd[b]) {
             r->cycles++;
             r->emitted += k + 1;
             r->t_draft += drafting;
@@ -570,9 +594,10 @@ int main(int argc, char** argv) {
         if (mtp_k && r->cycles) {
           fprintf(stderr, "nc_server: req %lld MTP: %d cycles, %.2f tokens/cycle, draft %.1f ms + verify/commit %.1f ms per cycle; acceptance", r->id,
                   r->cycles, (double)r->emitted / r->cycles, r->t_draft / r->cycles * 1e3, r->t_verify / r->cycles * 1e3);
-          for (int j = 0; j < draft_most; j++) fprintf(stderr, " d%d=%d/%d", j + 1, r->acc[j], r->reach[j]);
+          for (int j = 0; j < depth; j++) fprintf(stderr, " d%d=%d/%d", j + 1, r->acc[j], r->reach[j]);
           fprintf(stderr, "\n");
         }
+        if (r->copied) fprintf(stderr, "nc_server: req %lld copied %d drafts, %d stayed\n", r->id, r->copied, r->copy_kept);
         const int pre = (int)r->prompt.size() - r->cached;
         fprintf(stderr, "nc_server: req %lld: prompt %zu (cached %d) prefill steps %.2f s (%.1f tok/s), first token %.2f s; %d decode steps %.2f tok/s (shared steps)\n",
                 r->id, r->prompt.size(), r->cached, r->t_pf, r->t_pf > 0 ? pre / r->t_pf : 0., r->t_first - r->t_arrive,

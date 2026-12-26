@@ -313,6 +313,7 @@ nc_est() {  # N C MTP(0|1) -> estimated GiB in REPLY (the engine's allocation + 
   (( rows > 512 )) && f=$(( f + (rows - 512) * (s / 1024 + 4.0 * $2 / 1073741824) ))
   # MTP: what a request keeps of each draft it may have in a step is 9% of its state (b) (nc_gdp_scan_draft)
   local -i r=${NC_DRAFT_DEPTH:-0}
+  (( ${NC_DRAFT_COPY:-0} )) && r=7
   (( $3 )) && f=$(( f + 0.09 * b * (r ? r : 1) * $1 ))
   REPLY=$(printf %.1f $(( f + a * $1 * $2 / 1e6 + b * $1 + c * $2 / 1e6 + 5.7 + 0.5 )))
 }
@@ -326,6 +327,7 @@ nc_size() {  # -> RUNNING MAXCTX STEP NC_MTP NC_DR NC_EST NC_BUDGET NC_FIT; agen
   metal_budget; NC_BUDGET=$REPLY
   local -F bud=$REPLY
   NC_DR="depth 1"; (( ${NC_DRAFT_DEPTH:-0} )) && NC_DR="up to $NC_DRAFT_DEPTH drafts each"
+  (( ${NC_DRAFT_COPY:-0} )) && NC_DR="$NC_DR, copies up to 7"
   nc_mtp() {
     if [[ ${o_draft:-} == none ]]; then NC_MTP=0
     elif [[ -n ${MTP:-} ]]; then [[ $MTP == 0 ]] && NC_MTP=0 || NC_MTP=1

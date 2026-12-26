@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <iterator>
 #include <vector>
+#include "../../core/copydraft.h"
 
 namespace nc {
 
@@ -73,14 +74,18 @@ struct DraftPolicy {
   long looked = 0;                      // the round of the last
   int look = 0, target = 0;             // rounds left of this one, at so many rows
   bool looking = false, paid = false;   // is this round one; did the last one pay
-  bool drafted = false, timed = true;   // had the last round drafts; does this round's time count
+  bool drafted = false, timed = true;   // did the drafter run in the last round; does this round's time count
   double lost = 0, wait = 0;            // ms: what the last look cost, and how long until the next
   // the round: requests, the rate that time is worth (tokens a ms), the row count to measure (0: none), drafts so far, their worth
   int B = 0, aim = 0;
   double rate = 0, spent = 0;           // ms of its passes so far
+  bool go = false;                      // does the drafter run
   std::vector<int> room;
   std::vector<std::vector<float>> p;
   std::vector<std::vector<double>> w;
+  // Copied drafts (NC_DRAFT_COPY): how often they stay, by the length of the match; > 0: this request's are copied, after so many equal tokens
+  CopyPolicy copies;
+  std::vector<int> match;
 
   DraftPolicy(int seqs, int depth, int max_rows, int fixed) : seqs(seqs), depth(std::min(depth, kMax)), max_rows(max_rows), fixed(fixed) {
     for (double& n : tried) n = 30;
@@ -104,9 +109,9 @@ struct DraftPolicy {
   bool begin(std::vector<int> r) {
     room = std::move(r);
     B = (int)room.size();
-    p.assign(B, {}); w.assign(B, {});
+    p.assign(B, {}); w.assign(B, {}); match.assign(B, 0);
     aim = 0, spent = 0;
-    looking = false, timed = true;
+    looking = go = false, timed = true;
     if (B > seqs || B >= max_rows) return false;
     if (fixed) return B * (fixed + 1) <= max_rows;
     now++;
@@ -123,10 +128,37 @@ struct DraftPolicy {
     looking = look > 0;
     look -= looking;
     if (looking) looked = now, aim = std::max(target, B);
-    const bool go = looking ? aim > B : b > a;
+    go = looking ? aim > B : b > a;
     timed = !go || drafted;
     return go;
   }
+  // what a draft row adds to the step, about: with as many drafts each as make it cheapest (8 requests: 2.6 ms with one each, 1.0 with seven)
+  double row_ms() const {
+    double ms = 1e9;
+    for (int d = 1; d <= kMax && B * d < max_rows; d++) {
+      const int n = std::min(B * (d + 1), max_rows);
+      ms = std::min(ms, (step.at(n) - step.at(B)) / (n - B));
+    }
+    return ms;
+  }
+  // the tokens that followed request b's last `len` ones where they occurred before in it: n drafts that cost no pass. True: they are
+  // taken, because they are worth more than what the drafter gives a request
+  bool copy(int b, int n, int len) {
+    if (fixed || B > seqs || B >= max_rows || (looking && aim == B)) return false;
+    const int i = CopyPolicy::bucket(len);
+    // what a pass costs one request: with others in it, only what one more adds
+    const double a = copies.succ[i] / copies.tried[i], row = rate * row_ms(), share = rate * (B > 1 ? (pass.at(B) - pass.at(B - B / 2)) / (B / 2) : pass.at(1));
+    double v = 0, own = 0, best = 0, q = 1;
+    for (int j = 0; j < n; j++) v += std::max(0., (q *= a) - row);
+    for (int j = 0; go && j < depth; j++) best = std::max(best, own += cum[j] - row - share);
+    if (v <= best) return false;
+    q = 1;
+    for (int j = 0; j < n; j++) w[b].push_back(q *= a);
+    match[b] = len;
+    return true;
+  }
+  // the first pass, when some requests copy: does it pay for the n others alone
+  bool pays(int n) const { return looking || n * (cum[0] - rate * row_ms()) > rate * pass.at(n); }
   // the drafter gave request b another draft, with this probability
   void add(int b, float prob) {
     p[b].push_back(prob);
@@ -137,7 +169,7 @@ struct DraftPolicy {
     std::vector<int> s;
     if (d >= (fixed ? fixed : depth)) return s;
     int rows = B;
-    for (auto& x : p) rows += (int)x.size();
+    for (auto& x : w) rows += (int)x.size();
     const int far = std::min(rows + B, max_rows);
     const double price = far > rows ? rate * (step.at(far) - step.at(rows)) / (far - rows) : 1;  // of a row, tokens
     double gain = 0;
@@ -179,9 +211,10 @@ struct DraftPolicy {
     else if (!look) paid = timed && whole < tokens / rate, wait = paid ? 0 : std::min(100 * lost, 10000.);
     if (timed) step.learn(rows, ms, now);
     if (timed && rows > B) rest += 0.05 * (std::clamp(whole - ms - spent, 0., 10.) - rest);
-    drafted = rows > B;
+    drafted = spent > 0;
     const double r = looking ? 0.05 : 0.01;  // what it knew before a look is old
     for (int b = 0; b < B; b++) {
+      if (match[b] && k[b]) copies.copy_done(match[b], k[b], kept[b] + 1);
       if (p[b].empty()) continue;
       for (int d = 0; d < k[b] && d <= kept[b]; d++) {
         const int i = bin(p[b][d]);

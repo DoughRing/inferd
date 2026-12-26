@@ -55,6 +55,9 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   output head. A copy with one bit a weight (101 MB) now finds the best candidates and the real rows score those; every token still comes from the
   full head. A pass for 1 / 8 / 64 agents takes 2.3 -> 1.1, 3.6 -> 2.4, 18.4 -> 5.9 ms; with `NC_DRAFT_SEQS=64 NC_DRAFT_DEPTH=7`,
   1 / 32 / 64 agents: 91 -> 103, 586 -> 638, 750 -> 824 tok/s.
+- **NemoChonk: drafts copied from earlier in the request** (`NC_DRAFT_COPY=1`, off by default, MTP head on): when a request's last 8 tokens stood
+  earlier in it, the up to 7 tokens that followed there are its drafts, if they are worth more than the MTP head's. Flash-Next's path does the same. Mac
+  Studio M5 Ultra, 64 GPU cores, code sent back with a name changed, 1 / 4 / 16 / 64 agents: 145 -> 216, 254 -> 377, 576 -> 864, 1098 -> 1327 tok/s.
 
 ### Changed
 - **NemoChonk with the MTP head: the drafter computes a row only as far as it is used** (Mac): rows that give no draft, all of a prompt's but
