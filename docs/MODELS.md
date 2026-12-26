@@ -35,7 +35,8 @@ With `--kv GiB` (`NC_KV_GIB`) all agents share that much KV memory instead: a re
 and `--context` is only the longest one may be. When the budget is used up, idle conversations go first, then the newest
 request is preempted and starts again later: give the conversations of all agents room together, what was evicted is read again.
 Requests that begin with the same text read it once and hold it once (`NC_KV_SHARE`; `FANOUT_MIN` and `SNAP_BRANCH_MIN` as for
-the other models).
+the other models). Another question about a long text that was read for an earlier one reads only its last 1,000 tokens or so
+again (`NC_SNAP_BACK`).
 Presets: `exact` and `fast` are the same for NemoChonk (its 8-bit KV and indexer caches, `NC_KV8=1` / `NC_IXQ=1|2`, are
 capacity opt-ins that did not pass the formal KL gate; see docs/KNOBS.md).
 

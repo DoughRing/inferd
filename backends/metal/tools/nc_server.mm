@@ -39,6 +39,7 @@ struct Req : srv::Stream {
   double t_dec = 0;
   std::vector<int> eix;  // images: eix[pos] = the embeds row of prompt position pos (-1: text); empty without images
   int hint = 0;  // a snapshot point: the end of the leading system prompt (NC_SNAP_SYS) or of a text others begin with; 0 = none
+  int mark = 0;  // another, some way before the end of a long prompt (NC_SNAP_BACK)
   long long lead = 0; int lead_slot = -1;  // no slot yet: waits for this request there to read a text for both (0: for K/V blocks)
   int waited = 0;  // how many wait for what this one reads
   int cycles = 0, emitted = 0;  // MTP: rounds with drafts and the tokens out of them; by depth: drafts that were verified, that stayed
@@ -103,6 +104,7 @@ int main(int argc, char** argv) {
     }
     const bool shared = m.pool.blocks && knob::on(KN::NC_KV_SHARE);  // a prompt's prefix may be in any slot, and be waited for
     const int fanout_min = knob::i(KN::FANOUT_MIN), branch_min = (int)knob::strict(KN::SNAP_BRANCH_MIN);
+    const int back = std::max(knob::i(KN::NC_SNAP_BACK), 0);
     std::vector<Slot> slots(nslot);
     // NC_SNAP_SYS=N (lane nc-spark, 18 Dec; default 4096, 0 = off): a prompt whose leading system prompt (BOS, then
     // [SYSTEM_PROMPT]..[/SYSTEM_PROMPT] blocks) is >= N tokens gets a prefill chunk boundary and a state snapshot at its end,
@@ -126,16 +128,17 @@ int main(int argc, char** argv) {
       return nc::Model::Seq{r->slot, pos, n, r->prompt.data() + pos, 1, r->embeds.empty() ? nullptr : r->embeds.data(),
                             r->eix.empty() ? nullptr : r->eix.data() + pos};
     };
-    // Saves a snapshot where the request has read to, if one is due: at its hint, or at its prompt's end (no reply token is fed yet)
+    // Saves a snapshot where the request has read to, if one is due: at its hint, its mark, or its prompt's end (no reply token is
+    // fed yet)
     auto snapshot = [&](const Req* r) {
       const int n = (int)r->fed.size();
-      const bool text = n == r->hint;
-      if (!text && n != nc::prompt_end(r->prompt)) return;
+      if (n != r->hint && n != r->mark && n != nc::prompt_end(r->prompt)) return;
+      const nc::SnapKind kind = n == r->hint ? nc::kText : n == r->mark ? nc::kMark : nc::kEnd;
       auto& v = slots[r->slot].snaps;
-      if (!text) std::erase_if(v, [](const nc::Snap& x) { return !x.text; });  // the last prompt's end goes
+      if (kind != nc::kText) std::erase_if(v, [&](const nc::Snap& x) { return x.kind == kind; });  // the last prompt's goes
       if (!v.empty() && v.back().len >= n) return;
       if (v.size() == 4) v.erase(v.begin() + 1);  // 32 MB each
-      v.push_back({n, std::make_shared<std::vector<char>>(), text});
+      v.push_back({n, std::make_shared<std::vector<char>>(), kind});
       m.save_state(r->slot, *v.back().state);
     };
     // The chunk that ends at the system prompt's end must carry >= kSnapMinRows rows: a shorter one runs on the small-row
@@ -143,11 +146,15 @@ int main(int argc, char** argv) {
     // rows in a larger chunk, a reorder that failed the 8k KV8 KL leg (18 Dec). Such a request gets no snapshot; if others may
     // wait for it (NC_KV_SHARE), it gets one where it stands.
     auto stop_at = [&](Req* r, int pos, int snap_at, int P, int budget) {
-      if (pos < r->hint && r->hint - pos <= budget && r->hint - pos < kSnapMinRows) {
-        r->hint = shared ? pos : 0;
-        if (shared) snapshot(r);
+      int stop = pos < snap_at ? snap_at : pos < P ? P : goal(r);
+      for (int* h : {&r->hint, &r->mark}) {
+        if (pos < *h && *h - pos <= budget && *h - pos < kSnapMinRows) {
+          *h = shared ? pos : 0;
+          if (shared) snapshot(r);
+        }
+        if (pos < *h) stop = std::min(stop, *h);
       }
-      return pos < r->hint ? r->hint : pos < snap_at ? snap_at : pos < P ? P : goal(r);
+      return stop;
     };
     // Prefill order (lane ncopt, 19 Dec; host only: a request's rows compute the same whatever else shares its step, and
     // one request alone is never reordered). 0.8.0 handed a round's prefill budget out in arrival order, so a short ask
@@ -287,10 +294,11 @@ int main(int argc, char** argv) {
     const int reserve = (int)knob::strict(KN::ADMIT_RESERVE);
     const int step_rows = 1 + (mtp_k ? draft_most : 0);  // rows of a request in a decode step
     const Req* first = nullptr;  // has waited for its prefix and now waits for blocks: nobody is admitted before it
-    // the idle slot to take: the one unused for longest, those with a system prompt's snapshot (a warmed pack) last (NC_SNAP_SYS)
+    // the idle slot to take: the one unused for longest, those with a snapshot at the end of a system prompt (a warmed pack,
+    // NC_SNAP_SYS) or of a text for several last
     auto oldest = [&](bool holds, int but = -1) {
       int b = -1;
-      auto key = [&](int s) { return std::pair(!slots[s].snaps.empty() && slots[s].snaps[0].text, slots[s].used); };
+      auto key = [&](int s) { return std::pair(std::ranges::count(slots[s].snaps, nc::kText, &nc::Snap::kind) > 0, slots[s].used); };
       for (int s = 0; s < nslot; s++)
         if (!slots[s].req && s != but && (!holds || m.pool.size[s]) && (b < 0 || key(s) < key(b))) b = s;
       return b;
@@ -342,6 +350,9 @@ int main(int argc, char** argv) {
       r->slot = s;
       if (a.stop) r->hint = a.stop;
       if (r->hint < a.len + kSnapMinRows) r->hint = 0;
+      // A long prompt's mark: whole prefill_rows from where it starts, so that a last chunk of under 17 rows stays one and none arises
+      const int from = std::max(a.len, r->hint), rows = std::max(nc::prompt_end(r->prompt) - back - from, 0) / pf_rows * pf_rows;
+      r->mark = shared && back && rows >= std::min(8 * back, 8192) ? from + rows : 0;  // a shorter text is soon read again
       if (a.slot < 0) m.zero_slot(s);
       else {
         Slot& o = slots[a.slot];

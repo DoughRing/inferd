@@ -48,7 +48,7 @@ int main() {
         if (g() % 2) q.req->hint = upto(nc::prompt_end(t));
       }
       const int h = (int)(q.req ? q.req->fed : q.toks).size();
-      for (int at = 0; g() % 3 && (at += 1 + upto(h)) <= h;) q.snaps.push_back({at, nullptr, g() % 2 == 0});
+      for (int at = 0; g() % 3 && (at += 1 + upto(h)) <= h;) q.snaps.push_back({at, nullptr, nc::SnapKind(g() % 3)});
     }
     const Toks p = text();
     const int P = (int)p.size();

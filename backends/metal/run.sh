@@ -301,7 +301,7 @@ metal_budget() {
 # each takes 4 bytes a token of context (the indexer's scores) and s / 1,024 GiB of other scratch (from the buffers' sizes; Nano:
 # within 0.1 GiB of 20 starts on the 256 GB Mac Studio, 1 to 128 agents x 8,192 to 98,304, with 2,048 and 8,192 rows).
 # NC_KV_GIB (--kv): that many GiB in place of N x C tokens. What still grows with C then is the indexer's score table; and as N can be
-# large then, a snapshot for each slot is counted too (the size of its state).
+# large then, two snapshots for each slot are counted too (the size of its state).
 nc_est() {  # N C MTP(0|1) -> estimated GiB in REPLY (the engine's allocation + the tower + the margin); NC_FLASH=1: Flash
   local -F f a b c s k kv=${NC_KV_GIB:-0}
   local -i rows=${NC_PF_IDLE:--1}
@@ -320,7 +320,7 @@ nc_est() {  # N C MTP(0|1) -> estimated GiB in REPLY (the engine's allocation + 
   (( $3 )) && f=$(( f + 0.09 * b * (r ? r : 1) * $1 ))
   typeset -gi NC_KV_TOK=$(( kv * 1e6 / a ))  # what the budget holds
   k=$(( a * $1 * $2 / 1e6 ))
-  (( kv > 0 )) && k=$(( (kv < k ? kv : k) + 4.0 * $1 * $2 / 1073741824 + b * $1 ))
+  (( kv > 0 )) && k=$(( (kv < k ? kv : k) + 4.0 * $1 * $2 / 1073741824 + 2 * b * $1 ))
   REPLY=$(printf %.1f $(( f + k + b * $1 + c * $2 / 1e6 + 5.7 + 0.5 )))
 }
 nc_size() {  # -> RUNNING MAXCTX STEP NC_MTP NC_DR NC_EST NC_BUDGET NC_FIT; agents / context the user set are never changed

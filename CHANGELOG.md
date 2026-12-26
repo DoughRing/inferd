@@ -74,6 +74,10 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 - **NemoChonk on the Mac: the indexer scores keys that 16 decoding requests or more share once for all** (`NC_IX_MMA=1` with
   `--kv`, off by default): on the tensor units, as it scores a prompt chunk's rows. 32 / 64 / 128 agents on one document of 30,000
   tokens write 4 / 5 / 9% more a second, 11 / 13 / 14% with the other opt-in kernels on. fp32 sums in another order.
+- **NemoChonk on the Mac: a second question about a long text does not read it again** (with `--kv`; `NC_SNAP_BACK=0` turns it off): a
+  prompt can start only where a snapshot of the recurrent state was saved, and a question that came alone left one only at its own
+  end. A prompt of some 9,000 tokens or more now also saves one about 1,000 tokens before its end. Mac Studio M5 Ultra, 64 GPU
+  cores, 30,000 tokens: the second question has its first token after 0.6 s instead of 9.3, the first one 0.07 s later than before.
 
 ### Changed
 - **NemoChonk with the MTP head: the drafter computes a row only as far as it is used** (Mac): rows that give no draft, all of a prompt's but

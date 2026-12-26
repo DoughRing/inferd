@@ -9,9 +9,11 @@
 
 namespace nc {
 
-// A snapshot after the first len tokens of a slot, held once however many slots go on from it. text: the end of a long system
-// prompt or of a text that several prompts begin with; else a prompt's end, which the slot's next prompt end replaces.
-struct Snap { int len; std::shared_ptr<std::vector<char>> state; bool text; };
+// A snapshot after the first len tokens of a slot, held once however many slots go on from it. kText: the end of a long system
+// prompt or of a text that several prompts begin with. The slot's next one replaces the others: kEnd, a prompt's end, and kMark,
+// some way before the end of a long one.
+enum SnapKind { kEnd, kMark, kText };
+struct Snap { int len; std::shared_ptr<std::vector<char>> state; SnapKind kind; };
 
 constexpr int kSnapMinRows = 17;  // the smallest chunk that ends or starts at a snapshot inside a text (nc_server, stop_at)
 
