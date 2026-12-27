@@ -9,7 +9,7 @@ using namespace metal;
 
 constant constexpr int kHcW = 96;            // code words a row: 3072 dims / 32
 constant constexpr int kHcQ = 3 * kHcW + 1;  // words a query: signs (inverted), two magnitude planes, the magnitudes' sum
-struct NcHc { int n, V, D, keep, blocks, blk; };  // queries, rows, dims, rows a threadgroup re-scores for a query, 32-row blocks it scans; the head is in nc_blk.metal's blocks
+struct NcHc { int n, V, D, keep, blocks, blk; };  // queries, rows, dims, rows a threadgroup re-scores for a query, 32-row blocks it scans; the head: 0 in rows, 1 in nc_blk.metal's blocks, 2 in its 8-bit ones
 
 inline float nc_hc_flip(uint i) {
   uint h = i * 2654435761u;
@@ -146,8 +146,13 @@ kernel void nc_hc_score(device const uint* code [[buffer(0)]], device const floa
     const int q = c / a.keep, k = c % a.keep, v = ti[0][q][k * fold];
     device const bfloat* x = X + (size_t)(q0 + q) * a.D + lane;
     device const bfloat* w = W + (a.blk ? (size_t)(v / 32) * 32 * a.D + v % 32 * 64 : (size_t)v * a.D) + lane;
+    device const uchar* w8 = (device const uchar*)W + (size_t)(v / 32) * (a.D / 64) * 2112;
     float s = 0;
-    for (int d = 0; d < a.D; d += 32) s = fma(float(w[a.blk ? d / 64 * 2048 + d % 64 : d]), float(x[d]), s);
+    if (a.blk == 2) for (int d = 0; d < a.D; d += 32) {
+      device const uchar* b = w8 + d / 64 * 2112;
+      const float q = as_type<half>(ushort(b[2048 + (v % 8 * 2 + d / 32 % 2) * 4 + v / 8 % 4] << 7)) * 0x1p-16f;
+      s = fma(q * as_type<char>(b[v % 32 * 64 + d % 64 + lane]), float(x[d]), s);
+    } else for (int d = 0; d < a.D; d += 32) s = fma(float(w[a.blk ? d / 64 * 2048 + d % 64 : d]), float(x[d]), s);
     s = simd_sum(s);
     if (lane == 0) { const size_t o = ((size_t)(q0 + q) * ng.x + tg.x) * a.keep + k; cid[o] = v; csc[o] = s; }
   }

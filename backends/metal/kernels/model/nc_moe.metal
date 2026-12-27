@@ -45,12 +45,13 @@ inline void mma(const thread bfloat4* a, const thread bfloat4* b, thread float* 
 #pragma unroll
   for (ushort i = 0; i < 16; i++) d[i] = td[i];
 }
-// 1 if the cooperative tensors are laid out as MmaLane says. grid 1, 32 threads
-kernel void nc_moe_mma_ok(device int* ok [[buffer(0)]], uint lane [[thread_index_in_simdgroup]]) {
+// 1 if the cooperative tensors are laid out as MmaLane says, with bf16 on the right and with halves (nc_blk.metal). grid 1, 32 threads
+template <typename R>
+inline bool mma_same(uint lane) {
   using namespace mpp::tensor_ops;
   matmul2d<kMma, execution_simdgroup> op;
-  auto ta = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
-  auto tb = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto ta = op.template get_left_input_cooperative_tensor<bfloat, R, float>();
+  auto tb = op.template get_right_input_cooperative_tensor<bfloat, R, float>();
   auto td = op.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(ta)>, remove_addrspace_t<decltype(tb)>, float>();
   const MmaLane at(lane);
   bool same = ta.get_capacity() == 8 && tb.get_capacity() == 16 && td.get_capacity() == 16;
@@ -58,7 +59,10 @@ kernel void nc_moe_mma_ok(device int* ok [[buffer(0)]], uint lane [[thread_index
   for (ushort i = 0; i < 8 && same; i++) same = is(ta.get_multidimensional_index(i), at.c * 4 + i % 4, at.fr + i / 4 * 8);
   for (ushort i = 0; i < 16 && same; i++) same = is(tb.get_multidimensional_index(i), at.c * 4 + i % 4, at.fr + i / 4 * 8);
   for (ushort i = 0; i < 16 && same; i++) same = is(td.get_multidimensional_index(i), at.out(i), at.row(i));
-  same = simd_all(same);
+  return simd_all(same);
+}
+kernel void nc_moe_mma_ok(device int* ok [[buffer(0)]], uint lane [[thread_index_in_simdgroup]]) {
+  const bool same = mma_same<bfloat>(lane) & mma_same<half>(lane);
   if (lane == 0) *ok = same;
 }
 

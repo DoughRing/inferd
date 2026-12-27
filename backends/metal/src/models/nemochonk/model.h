@@ -495,19 +495,27 @@ struct Model {
   // ---- NC_BLK: bf16 matrices in blocks of 32 outputs x 64 columns (kernels/model/nc_blk.metal), made at start in place of
   // the checkpoint's rows (same values, same size). 1: the output head and the router; 2: every bf16 matrix but the embedding
   std::set<const void*> blks;  // the buffers in that layout
+  bool blk8 = false;           // NC_BLK8: with 8-bit weights, half the size and an approximation
   void blk_init() {
+    if (knob::on(KN::NC_BLK8)) {
+      if (knob::i(KN::NC_BLK) != 2) fprintf(stderr, "nemochonk: NC_BLK8=1 needs NC_BLK=2: ignored\n");
+      else if (w8) { fprintf(stderr, "nemochonk: NC_W8 copies the rows that NC_BLK8 replaces, both as 8 bits: set one of them\n"); exit(1); }
+      else if (g.nax && !moe_mma_ok()) fprintf(stderr, "nemochonk: NC_BLK8 is off: matmul2d lays its operands out over the lanes in another way than MLX's kernels and these expect\n");
+      else blk8 = g.nax;
+    }
     if (!knob::i(KN::NC_BLK)) return;
     if (!g.nax) { fprintf(stderr, "nemochonk: NC_BLK is off: this GPU has no neural accelerators\n"); return; }
     auto conv = [&](id<MTLBuffer> W, int N, int K) -> id<MTLBuffer> {
       if (K % 64) return W;  // stays in rows, on the kernels for them
       const NcBlk a{0, N, K, 0};
       const int Np = (N + 31) / 32 * 32;
-      id<MTLBuffer> q = bufb((size_t)Np * K * 2);
+      id<MTLBuffer> q = bufb(blk8 ? (size_t)Np * (K / 64) * 66 : (size_t)Np * K * 2);
       at_start("NC_BLK", [&](Enc& e) {
-        e.k("nc_blk_pack").buf(0, W).buf(1, q).args(2, a);
+        e.k(blk8 ? "nc_blk8_pack" : "nc_blk_pack").buf(0, W).buf(1, q).args(2, a);
         e.threads(MTLSizeMake(K / 32, Np, 1), MTLSizeMake(32, 8, 1));
       });
       g.release(W);
+      if (blk8) weight_bytes -= (size_t)N * K * 2 - q.length;
       blks.insert((__bridge const void*)q);
       return q;
     };
@@ -527,7 +535,7 @@ struct Model {
     head = conv(head, cfg.V, D);
     for (Layer& y : Ls) layer(y);
     if (has_mtp) { layer(mtp); if (all) mtp_lin = conv(mtp_lin, D, 2 * D); }
-    fprintf(stderr, "nemochonk: NC_BLK=%d: %zu matrices in blocks\n", knob::i(KN::NC_BLK), blks.size());
+    fprintf(stderr, "nemochonk: NC_BLK=%d: %zu matrices in blocks%s (%.1f GiB of weights in all)\n", knob::i(KN::NC_BLK), blks.size(), blk8 ? ", 8-bit weights" : "", weight_bytes / 1073741824.0);
   }
   // C [M][N] = A [M][K] W^T, W in blocks; out 0 bf16, 1 fp32, 2 bf16 through the squared ReLU. The kernel goes by rows and
   // outputs, from the time of every matrix of the model at 1-2,048 rows. Up to 8 rows on simdgroups (a step that verifies a
@@ -536,6 +544,15 @@ struct Model {
   // layers: router 0.25 ms on 16-row tiles, 2.3 on 64-row tiles; shared expert 1.7 ms on 32, 5.5 on 64)
   void blk_mm(Enc& e, id<MTLBuffer> A, id<MTLBuffer> W, BufRef C, int M, int N, int K, int out) {
     const NcBlk a{M, N, K, cfg.clamp};
+    if (blk8) {  // from registers up to `most` rows, which small matrices need longest: their few tiles keep more cores busy
+      const int most = N <= 1024 ? 1024 : N < 16384 ? 256 : N < 65536 ? 128 : 32;
+      const int i = M > most ? 2 : M <= 16 || (N <= 1024 && M <= 128) ? 0 : 1, R = i < 2 ? 16 : 128;
+      static const char* const nm[3][3] = {{"nc_blk8_regs_8_b", "nc_blk8_regs_8_f", "nc_blk8_regs_8_a"}, {"nc_blk8_regs_4_b", "nc_blk8_regs_4_f", "nc_blk8_regs_4_a"},
+                                           {"nc_blk8_mm_b", "nc_blk8_mm_f", "nc_blk8_mm_a"}};
+      e.k(nm[i][out]).buf(0, A).buf(1, W).buf(2, C).args(3, a);
+      e.groups(MTLSizeMake((M + R - 1) / R, (N + 31) / 32, 1), MTLSizeMake(256 >> i, 1, 1));
+      return;
+    }
     const int i = M <= 4 ? 0 : M <= 8 ? 1 : M <= 16 || (N <= 1024 && M <= 256) ? 2 : M <= 128 && N < 16384 ? 3 : 4;
     static const char* const nm[5][3] = {{"nc_blk_mv_4_b", "nc_blk_mv_4_f", "nc_blk_mv_4_a"}, {"nc_blk_mv_8_b", "nc_blk_mv_8_f", "nc_blk_mv_8_a"},
                                          {"nc_blk_mm_16_b", "nc_blk_mm_16_f", "nc_blk_mm_16_a"}, {"nc_blk_mm_32_b", "nc_blk_mm_32_f", "nc_blk_mm_32_a"},
@@ -1440,7 +1457,7 @@ struct Model {
   }
   // the drafts for the m hiddens in fout -> hc_tok, hc_prob
   void hc_pick(Enc& e, int m) {
-    struct { int n, V, D, keep, blocks, blk; } a{m, cfg.V, cfg.D, m <= 8 ? 4 : 1, cfg.V / 32 / kHcGroups, (int)blks.count((__bridge const void*)head)};
+    struct { int n, V, D, keep, blocks, blk; } a{m, cfg.V, cfg.D, m <= 8 ? 4 : 1, cfg.V / 32 / kHcGroups, !blks.count((__bridge const void*)head) ? 0 : blk8 ? 2 : 1};
     const int nq = m <= 1 ? 1 : m <= 2 ? 2 : m <= 4 ? 4 : 8, C = kHcGroups * a.keep;
     e.k("nc_hc_query").buf(0, fout).buf(1, hc_q);
     e.groups(MTLSizeMake(m, 1, 1), MTLSizeMake(96, 1, 1));

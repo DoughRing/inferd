@@ -82,6 +82,11 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   largest step and each token of `--context`, 33 GiB at 1,048,576 on a Mac Studio, however short the prompts were. The table is
   now as wide as the longest text in a step, 8 GiB at most there. 128 agents with contexts up to 1M start in 109 GiB with `--kv 40`,
   before in 134. While a text of more than 262,144 tokens is read, a step has fewer prompt rows. Same bits.
+- **`NC_BLK8=1` (opt-in, with `NC_BLK=2`): those blocks with 8-bit weights**, an int8 a weight and a scale for 32 columns of an output, made
+  at start from the bf16 values. A step reads half the bytes: 6.8 ms instead of 10.1 with one agent, 14.9 instead of 19.0 with 16, as long
+  as before in prompts (GPU time, Mac Studio M5 Ultra, 64 GPU cores). The model takes 3.8 GiB less memory. An approximation (weight error
+  0.6%): KL 0.0026 to 0.0029 against main's kernels, where main against itself has 0.0020. In these matrices a row has the same bits in every
+  step of up to 16 rows (the experts of `NC_MOE_LAYOUT=2` still change at 9). Not together with `NC_W8`.
 
 ### Changed
 - **NemoChonk with the MTP head: the drafter computes a row only as far as it is used** (Mac): rows that give no draft, all of a prompt's but
