@@ -13,6 +13,26 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
 
 ## [Unreleased]
 
+## [0.8.3] - 2026-12-28
+
+Faster NemoChonk with many agents, NemoChonk tool calls and strict schemas that work, snapshot tiers that clean up
+after themselves, and two new kinds of checkpoint on the Mac. Every default is exact: on the release gates' prompts,
+served replies are byte-identical to 0.8.2 at B = 1 on every tier-1 model. The NemoChonk fixes below change what the
+front end returns for tool calls and how a second turn is encoded, not the engine's arithmetic. Speed figures are
+served (through the front end) at `run.sh` defaults.
+
+### Added
+- **Mac: MLX checkpoints with 2- or 3-bit routed experts load** (for example `mlx-community/Qwen4-35B-A3B-oQ3e-mtp`):
+  the expert stacks are widened to 4 bits at load with the same scale and bias per group, so the arithmetic is the
+  checkpoint's own (exact). Until 0.8.2 such a checkpoint stopped with "unsupported width". The widened experts take
+  more memory than the file (about 16.9 GiB instead of 13.1 for that checkpoint). Checkpoints with 4- and 8-bit
+  experts load as before, with the same weight bytes.
+- **Mac, Inkling 2 Mini: the FV51MAC1 (Neutrino-2) pack format** (PR #50): `run.sh` and `ink_server` detect a
+  `*.weights` file with that magic and load it with native packed kernels. The loader checks every header field, table
+  and index before use and refuses a file that fails (a host test with 125 malformed files and random mutations). Our
+  gates have no such file, so this path is tested only by the contributor; Inkling's safetensors checkpoints are
+  unchanged (served replies byte-identical to 0.8.2).
+
 ### Changed
 - **NemoChonk, second turns** (Mac front end, also used on the DGX Spark): prompts are cut into turns at `[INST]`, so only new
   messages are encoded (same ids; a 39,000-token prompt took 27 ms a request) and an earlier reply enters the next prompt as the ids
@@ -20,7 +40,9 @@ field-by-field status in [docs/API-COMPAT.md](docs/API-COMPAT.md).
   empty think block of thinking-off replies in the history as well, so a next turn reads the new messages only.
 - **NemoChonk decodes faster with many agents: tokens are picked without a scalar loop or a sort** (`src/core/fast_pick.h`): each row's
   262,144 logits were scanned one after another while the GPU waited, 25 ms a step at 64 rows. NEON scans, a heap for `top_k`, and
-  on the Mac all rows side by side. Same tokens, same seeds. Every server that samples with `srv::sample` gets the faster scan. The scans have a scalar fallback for builds without NEON, and a row holding a NaN takes the scalar loop.
+  on the Mac all rows side by side. Same tokens, same seeds. Served, `bench/quick64.py` 4k, 3 rounds, exact, 512 GB Mac
+  Studio, 3 runs per arm interleaved against main before the change: 64 agents 529 -> 674 tok/s (+27.5%), 128 agents 644
+  -> 884 (+37.2%), tokens per joule at the wall up 3-4%. Every server that samples with `srv::sample` gets the faster scan. The scans have a scalar fallback for builds without NEON, and a row holding a NaN takes the scalar loop.
 - **Snapshot tiers clean up after themselves** (DGX Spark `SNAP_DIR` / `DS_SNAP_DIR`, Mac `SPILL_DIR`). Replies are
   unchanged; only which files stay on disk changes. The defaults:
   - `SNAP_TTL_H` (24): an entry not used for this many hours is removed, at start and every `SNAP_SWEEP_S` (300 s)

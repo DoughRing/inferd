@@ -145,6 +145,9 @@ the mlx-community 4-bit, 8-bit and bf16 builds of the same model *(study log: "W
   equals Metal's `uint4b_format`, so these weights can feed tensor ops without repacking *(study log: "4-bit GEMM, day 1
   (2026-10-29)")*.
 - **bf16:** `bits = 16`, `wq` holds `[N, K]` bf16 rows; `s`/`b` unused.
+- **Other widths are widened at load, exactly:** 5- and 6-bit linears to 8 bits (`load_qlinear_any`, Qwen4 family);
+  2- and 3-bit routed-expert stacks (e.g. oQ3e checkpoints; 0.8.3, `moe.h` `moe_widen_row4`) to 4 bits. Each group
+  keeps its scale and bias, so every weight value is the checkpoint's own; only memory grows.
 
 ### Fusion at load
 
